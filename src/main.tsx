@@ -11,11 +11,14 @@ import { DeleteConfirmation } from './DeleteConfirmation'
 import { FlowPanel } from './FlowPanel'
 import { isDeleteShortcut } from './keyboard'
 import { PhotoIntakePage } from './PhotoSets'
+import { PointDataFields, PointDetails } from './PointDetails'
 import { RecordTitle } from './RecordTitle'
+import { routeForFlow } from './processRoutes'
+import type { ProcessRoutes } from './processRoutes'
 import { Viewer } from './Viewer'
 import type { ViewerControls, ViewerStatus } from './Viewer'
 import { nodeNotation } from './types'
-import type { CameraPose, Flow, Model, NodeType, Pick, Point, Room } from './types'
+import type { CameraPose, Flow, ImprovementPractice, Model, NodeType, OperationMetrics, Pick, Point, Room } from './types'
 import './styles.css'
 
 interface PointDraft extends Pick {
@@ -25,6 +28,8 @@ interface PointDraft extends Pick {
   title: string
   description: string
   node_type: NodeType
+  metrics: OperationMetrics
+  practices: ImprovementPractice[]
 }
 
 interface ModelFlows {
@@ -40,10 +45,18 @@ function ErrorMessage({ children }: { children: string }) {
 }
 
 function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string }) {
+  const viewerStorageKey = `room3d:viewer-open:${roomId}`
   const [room, setRoom] = useState<Room | null>(null)
   const [roomError, setRoomError] = useState('')
   const [roomAttempt, setRoomAttempt] = useState(0)
-  const [opened, setOpened] = useState(false)
+  const [viewerRequested, setViewerRequested] = useState(() => {
+    if (focusPoint) return false
+    try {
+      return window.localStorage.getItem(viewerStorageKey) === '1'
+    } catch {
+      return false
+    }
+  })
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState('')
   const [viewerStatus, setViewerStatus] = useState<ViewerStatus>('loading')
@@ -56,6 +69,8 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
   const [flowState, setFlowState] = useState<ModelFlows | null>(null)
   const [flowAttempt, setFlowAttempt] = useState(0)
   const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null)
+  const [processRoutes, setProcessRoutes] = useState<ProcessRoutes>({ routes: [], hasCycle: false, truncated: false })
+  const [preferredRoute, setPreferredRoute] = useState<string>()
   const [choosing, setChoosing] = useState(false)
   const [draft, setDraft] = useState<PointDraft | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -74,11 +89,13 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
 
   const model = room?.model
   const modelId = model?.id
+  const opened = !!model && viewerRequested
   const ready = opened && viewerStatus === 'ready'
   const fullscreen = nativeFullscreen || expanded
   const modelFlows = flowState?.modelId === modelId ? flowState : null
   const flows = modelFlows?.flows ?? EMPTY_FLOWS
   const selectedFlow = flows.find((flow) => flow.id === selectedFlowId)
+  const selectedRoute = routeForFlow(processRoutes.routes, selectedFlow?.id, preferredRoute)
   const canAdd = ready && pointsLoaded && !uploading && !saving && !draft
   const sortedPoints = useMemo(() => [...points].sort((a, b) => a.number - b.number), [points])
 
@@ -91,6 +108,15 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
       })
     return () => abort.abort()
   }, [roomId, roomAttempt])
+
+  useEffect(() => {
+    if (!opened) return
+    try {
+      window.localStorage.setItem(viewerStorageKey, '1')
+    } catch {
+      // The viewer still works if browser storage is unavailable.
+    }
+  }, [opened, viewerStorageKey])
 
   useEffect(() => {
     function syncFullscreen() {
@@ -128,7 +154,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
           if (point) {
             queuedPose.current = point.camera
             setSelectedId(point.id)
-            setOpened(true)
+            setViewerRequested(true)
           }
         }
       })
@@ -155,7 +181,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
   function openViewer() {
     if (opened) return
     setViewerStatus('loading')
-    setOpened(true)
+    setViewerRequested(true)
   }
 
   function beginPlacement() {
@@ -179,10 +205,10 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
     const nextNumber = points.reduce((max, point) => Math.max(max, point.number), 0) + 1
     setChoosing(false)
     setDraft({ ...pick, request_id: crypto.randomUUID(), number: String(nextNumber),
-      title: '', description: '', node_type: 'process' })
+      title: '', description: '', node_type: 'process', metrics: {}, practices: [] })
   }
 
-  function updateDraftField<K extends 'number' | 'title' | 'description' | 'node_type'>(field: K, value: PointDraft[K]) {
+  function updateDraftField<K extends 'number' | 'title' | 'description' | 'node_type' | 'metrics' | 'practices'>(field: K, value: PointDraft[K]) {
     setDraft((current) => current && { ...current, [field]: value })
     setSaveError('')
   }
@@ -191,7 +217,8 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
     if (!modelId || draft || choosing || saving || uploading) return
     setSelectedId(point.id)
     setSelectedFlowId(null)
-    setDraft({ ...point, request_id: crypto.randomUUID(), number: String(point.number) })
+    setDraft({ ...point, request_id: crypto.randomUUID(), number: String(point.number),
+      metrics: point.metrics ?? {}, practices: point.practices ?? [] })
   }
 
   async function savePoint(event: FormEvent<HTMLFormElement>) {
@@ -206,6 +233,10 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
       setSaveError('Заполните название рабочего места и описание операции.')
       return
     }
+    if (draft.practices.some((practice) => !practice.title.trim() || !practice.description.trim() || !practice.result.trim())) {
+      setSaveError('Заполните название, описание и результат каждой практики.')
+      return
+    }
     setSaving(true)
     setSaveError('')
     try {
@@ -215,6 +246,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(draft.id ? {
           number, title: draft.title, description: draft.description, node_type: draft.node_type,
+          metrics: draft.metrics, practices: draft.practices,
         } : { ...draft, number }),
       })
       setPoints((items) => items.some((point) => point.id === saved.id)
@@ -283,7 +315,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
       setPointsError('')
       setViewerStatus('loading')
       setRoom((current) => current && { ...current, model: uploaded })
-      setOpened(true)
+      setViewerRequested(true)
     } catch (error) {
       setUploadError(error instanceof ApiError ? error.message : 'Не удалось загрузить файл. Попробуйте ещё раз.')
     } finally {
@@ -302,11 +334,17 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
     }
   }
 
-  function chooseFlow(flow: Flow) {
+  function selectFlow(flow: Flow, routeId?: string) {
     if (draft || choosing) return
     queuedPose.current = null
     setSelectedId(null)
     setSelectedFlowId(flow.id)
+    setPreferredRoute(routeId ?? selectedRoute?.id)
+  }
+
+  function chooseFlow(flow: Flow, routeId?: string) {
+    if (draft || choosing) return
+    selectFlow(flow, routeId)
     openViewer()
   }
 
@@ -319,7 +357,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
         ? current.flows.map((item) => item.id === flow.id ? flow : item)
         : [...current.flows, flow] }
     })
-    chooseFlow(flow)
+    selectFlow(flow)
   }
 
   function removeFlow(versionId: string, flowId: string) {
@@ -365,7 +403,10 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
     viewer.current?.focus()
   }
 
-  const pointEditor = draft && <form className="point-form" onSubmit={savePoint}>
+  const pointEditor = draft && <form className="point-form" onSubmit={savePoint} onInvalidCapture={(event) => {
+    const details = (event.target as HTMLElement).closest('details')
+    if (details) details.open = true
+  }}>
     <h3>{draft.id ? 'Редактировать точку' : 'Новая точка'}</h3>
     <fieldset disabled={saving || uncertainSave}>
       <label>Номер<input type="number" min="1" max="999999" step="1" required
@@ -377,12 +418,16 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
         placeholder="Что делают на рабочем месте"
         value={draft.description} onChange={(event) => updateDraftField('description', event.target.value)} /></label>
       <div className="flow-field">
-        <label htmlFor="point-node-type">Тип точки в DFD</label>
+        <label htmlFor="point-node-type">Тип объекта VSM</label>
         <select id="point-node-type" value={draft.node_type}
           onChange={(event) => updateDraftField('node_type', event.target.value as NodeType)}>
           {Object.entries(nodeNotation).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
         </select>
       </div>
+      <PointDataFields metrics={draft.metrics} practices={draft.practices}
+        onMetrics={(metrics) => updateDraftField('metrics', metrics)}
+        onPractices={(practices) => updateDraftField('practices', practices)} />
+      {!draft.id && <p className="media-hint">Фото и видео можно добавить после сохранения точки.</p>}
     </fieldset>
     {saveError && <ErrorMessage>{saveError}</ErrorMessage>}
     <div className="form-actions">
@@ -469,11 +514,12 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
 
               <div className="viewport">
                 {model && opened && (
-                  <Viewer key={`${model.id}:${viewerAttempt}`} ref={viewer} url={model.url}
+                  <Viewer key={`${model.id}:${viewerAttempt}`} ref={viewer} url={model.url} modelId={model.id}
                     choosingPoint={choosing} draftPosition={draft && !draft.id ? draft.position : null}
                     showPointInfo={fullscreen && !draft && !choosing} onEditPoint={editPoint}
                     onDeletePoint={requestPointDeletion}
                     points={points} flows={flows} selectedPoint={selectedId} selectedFlow={selectedFlow}
+                    processRoutes={processRoutes.routes} selectedRoute={selectedRoute}
                     onPick={pickLocation} onFlowClick={chooseFlow}
                     onPointClick={(point) => {
                       if (draft || choosing) return
@@ -567,7 +613,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
                         </div>
                       </div>
                       <div id={descriptionId} className="point-description" hidden={!active}>
-                        <p>{point.description}</p>
+                        {active && modelId && <PointDetails modelId={modelId} point={point} disabled={uploading || saving || choosing} />}
                       </div>
                     </div>
                   })}
@@ -578,8 +624,10 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
           {modelId && <FlowPanel key={modelId} endpoint={`/api/models/${modelId}/flows`} points={sortedPoints} flows={flows}
             loaded={pointsLoaded && !!modelFlows?.flows} loadError={modelFlows?.error || pointsError}
             disabled={uploading || saving || !!draft || !!confirmPoint || choosing}
-            selectedFlow={selectedFlow} selectedPointId={selectedId}
-            onPointClick={chooseFromList} onRequestDeletePoint={requestPointDeletion} onFlowClick={chooseFlow}
+            selectedFlow={selectedFlow} selectedPointId={selectedId} selectedRouteId={selectedRoute?.id}
+            onRoutesChange={setProcessRoutes}
+            onPointClick={chooseFromList} onRequestEditPoint={editPoint} onRequestDeletePoint={requestPointDeletion}
+            onFlowClick={selectFlow} onInspectFlow={chooseFlow}
             onClear={() => { setSelectedId(null); setSelectedFlowId(null) }}
             onSave={(flow) => storeFlow(modelId, flow)}
             onDelete={(flowId) => removeFlow(modelId, flowId)}
@@ -626,7 +674,7 @@ function App() {
   return <>
     <header className="topbar">
       <div className="topbar-content">
-        <a href="#/enterprises" className="brand"><span className="brand-icon"><Box size={21} /></span> Room3D</a>
+        <a href="#/enterprises" className="brand">Производственный обзор</a>
         <div className="topbar-divider" />
         <a href="#/enterprises" className="topbar-section">Предприятия</a>
       </div>

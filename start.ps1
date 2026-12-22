@@ -31,7 +31,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
     }
 
-    Write-Host "Room3D is available at http://127.0.0.1:$Port"
+    Write-Host "http://127.0.0.1:$Port"
     & $room3dPython -m uvicorn server:app --host 127.0.0.1 --port $Port
 }
 finally {

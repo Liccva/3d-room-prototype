@@ -1,12 +1,13 @@
-import { useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { Ref } from 'react'
 import { Pencil, Trash2, X } from 'lucide-react'
 import * as THREE from 'three'
-import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
-import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
-import { disposeSceneFlows, highlightSceneFlows, makeSceneFlows } from './sceneFlows'
+import { createModelView, disposeAsset, frameModel, loadModel } from './modelScene'
+import { PointDetails } from './PointDetails'
+import { disposeSceneFlows, highlightSceneFlows, makeSceneFlows, sceneFlowKey } from './sceneFlows'
+import type { SceneFlow } from './sceneFlows'
+import { representativeFlow } from './processRoutes'
+import type { ProcessRoute } from './processRoutes'
 import { flowNotation } from './types'
 import type { CameraPose, Flow, Pick, Point, Vec3 } from './types'
 
@@ -21,18 +22,21 @@ export interface ViewerControls {
 interface ViewerProps {
   ref: Ref<ViewerControls>
   url: string
+  modelId: string
   choosingPoint: boolean
   points: Point[]
   flows: Flow[]
   draftPosition: Vec3 | null
   selectedPoint: string | null
   selectedFlow: Flow | undefined
+  processRoutes: ProcessRoute[]
+  selectedRoute?: ProcessRoute
   showPointInfo: boolean
   onPick: (point: Pick) => void
   onPointClick: (point: Point) => void
   onEditPoint: (point: Point) => void
   onDeletePoint: (point: Point) => void
-  onFlowClick: (flow: Flow) => void
+  onFlowClick: (flow: Flow, routeId?: string) => void
   onStatus: (status: ViewerStatus, message?: string) => void
 }
 
@@ -40,60 +44,25 @@ const navigationKeys = new Set([
   'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight',
 ])
 
-function disposeAsset(asset: THREE.Object3D) {
-  const geometries = new Set<THREE.BufferGeometry>()
-  const materials = new Set<THREE.Material>()
-  const textures = new Set<THREE.Texture>()
-  asset.traverse((object) => {
-    if (!(object instanceof THREE.Mesh)) return
-    geometries.add(object.geometry)
-    for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
-      materials.add(material)
-      for (const value of Object.values(material)) {
-        if (value instanceof THREE.Texture) textures.add(value)
-      }
-    }
-  })
-  for (const geometry of geometries) geometry.dispose()
-  for (const material of materials) material.dispose()
-  for (const texture of textures) {
-    const bitmap = texture.source.data
-    if (typeof ImageBitmap !== 'undefined' && bitmap instanceof ImageBitmap) bitmap.close()
-    texture.dispose()
-  }
-}
-
-function startPose(asset: THREE.Object3D, bounds: THREE.Box3, scale: number): CameraPose {
-  const authored = asset.getObjectByName('Room3D_Start')
-  if (authored instanceof THREE.Camera) {
-    const position = authored.getWorldPosition(new THREE.Vector3())
-    const direction = authored.getWorldDirection(new THREE.Vector3())
-    return {
-      position: position.toArray(),
-      target: position.addScaledVector(direction, scale).toArray(),
-    }
-  }
-
-  const center = bounds.getCenter(new THREE.Vector3())
-  const size = bounds.getSize(new THREE.Vector3())
-  const eye = bounds.min.y + Math.min(Math.max(1.6, scale * 0.045), size.y * 0.68 || scale * 0.1)
-  let position: Vec3 = [center.x, eye, bounds.max.z - size.z * 0.18]
-  let target: Vec3 = [center.x, eye, center.z - Math.max(size.z * 0.18, scale * 0.02)]
-  if (size.x > size.z * 1.4) {
-    position = [bounds.max.x - size.x * 0.18, eye, center.z]
-    target = [center.x - size.x * 0.18, eye, center.z]
-  }
-  return { position, target }
-}
-
 export function Viewer(props: ViewerProps) {
   const stage = useRef<HTMLDivElement>(null)
   const canvasHost = useRef<HTMLDivElement>(null)
   const markerElements = useRef(new Map<string, HTMLElement>())
   const current = useRef(props)
   const commands = useRef<ViewerControls | null>(null)
-  const [hoveredFlowId, setHoveredFlowId] = useState<string | null>(null)
-  const labeledFlow = props.flows.find((flow) => flow.id === hoveredFlowId) ?? props.selectedFlow
+  const [hoveredFlow, setHoveredFlow] = useState<{ id: string; routeId?: string } | null>(null)
+  const labeledFlow = props.flows.find((flow) => flow.id === hoveredFlow?.id) ?? props.selectedFlow
+  const labeledRoute = hoveredFlow?.routeId
+    ? props.processRoutes.find((route) => route.id === hoveredFlow.routeId)
+    : hoveredFlow ? undefined : props.selectedRoute
+  const sceneRoutes = useMemo(() => {
+    const scenePoints = new Set(props.points.map((point) => point.id))
+    return props.processRoutes.flatMap((route) => {
+      const flow = representativeFlow(route, props.processRoutes,
+        (link) => scenePoints.has(link.source_id) && scenePoints.has(link.target_id))
+      return flow ? [{ route, flow }] : []
+    })
+  }, [props.points, props.processRoutes])
 
   useEffect(() => { current.current = props }, [props])
   useImperativeHandle(props.ref, () => ({
@@ -108,28 +77,18 @@ export function Viewer(props: ViewerProps) {
     if (!root || !host) return
     current.current.onStatus('loading')
 
-    let renderer: THREE.WebGLRenderer
+    let view: ReturnType<typeof createModelView>
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
+      view = createModelView()
     } catch {
       current.current.onStatus('error', 'Браузер не смог запустить WebGL.')
       return
     }
 
+    const { renderer, scene, camera } = view
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
-    renderer.setClearColor(0x151d27)
-    renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.12
     renderer.domElement.setAttribute('aria-hidden', 'true')
     host.appendChild(renderer.domElement)
-
-    const scene = new THREE.Scene()
-    const camera = new THREE.PerspectiveCamera(61, 1, 0.03, 1000)
-    camera.rotation.order = 'YXZ'
-    scene.add(new THREE.HemisphereLight(0xe4efff, 0x7d7466, 2.45))
-    const light = new THREE.DirectionalLight(0xffefd9, 2.1)
-    light.position.set(6, 10, 4)
-    scene.add(light)
 
     const keyboard = new Set<string>()
     const forward = new THREE.Vector3()
@@ -140,11 +99,6 @@ export function Viewer(props: ViewerProps) {
     const raycaster = new THREE.Raycaster()
     Object.assign(raycaster.params, { Line2: { threshold: 6 } })
     const ndc = new THREE.Vector2()
-    const loader = new GLTFLoader()
-    const draco = new DRACOLoader().setDecoderPath('/decoders/draco/')
-    const ktx2 = new KTX2Loader().setTranscoderPath('/decoders/basis/').detectSupport(renderer)
-    loader.setDRACOLoader(draco).setKTX2Loader(ktx2).setMeshoptDecoder(MeshoptDecoder)
-
     let asset: THREE.Object3D | null = null
     let initial: CameraPose | null = null
     let speed = 2.5
@@ -152,8 +106,10 @@ export function Viewer(props: ViewerProps) {
     let drawnFlows: ReturnType<typeof makeSceneFlows> = []
     let previousFlows: Flow[] | null = null
     let previousPoints: Point[] | null = null
+    let previousRoutes: ProcessRoute[] | null = null
     let previousSelectedFlow: string | null = null
     let previousSelectedPoint: string | null = null
+    let previousRouteId: string | undefined
     let closed = false
     let frame = 0
     let lastFrame = 0
@@ -178,27 +134,18 @@ export function Viewer(props: ViewerProps) {
     const abort = new AbortController()
     async function load() {
       try {
-        const response = await fetch(props.url, { signal: abort.signal })
-        if (!response.ok) throw new Error('Model fetch failed')
-        const buffer = await response.arrayBuffer()
-        if (closed) return
-        const gltf = await loader.parseAsync(buffer, new URL('.', response.url).href)
+        const loaded = await loadModel(props.url, renderer, abort.signal)
         if (closed) {
-          disposeAsset(gltf.scene)
+          disposeAsset(loaded)
           return
         }
-        asset = gltf.scene
+        asset = loaded
         scene.add(asset)
-        const bounds = new THREE.Box3().setFromObject(asset)
-        if (bounds.isEmpty()) throw new Error('Empty model bounds')
-        const scale = Math.max(bounds.getSize(new THREE.Vector3()).length(), 0.001)
+        const { pose, scale } = frameModel(asset, camera)
         sceneScale = scale
         speed = Math.max(scale * 0.12, 0.005)
-        camera.near = Math.min(0.06, scale / 4000)
-        camera.far = Math.max(scale * 25, 30)
-        camera.updateProjectionMatrix()
-        initial = startPose(asset, bounds, scale)
-        goTo(initial)
+        initial = pose
+        needsRender = true
         current.current.onStatus('ready')
         root?.focus({ preventScroll: true })
       } catch {
@@ -240,7 +187,7 @@ export function Viewer(props: ViewerProps) {
     function pointerDown(event: PointerEvent) {
       if (event.button !== 0 || !asset || pointer) return
       root?.focus({ preventScroll: true })
-      setHoveredFlowId(null)
+      setHoveredFlow(null)
       pointer = { id: event.pointerId, x: event.clientX, y: event.clientY,
         lastX: event.clientX, lastY: event.clientY, moved: false }
       renderer.domElement.setPointerCapture(event.pointerId)
@@ -248,7 +195,11 @@ export function Viewer(props: ViewerProps) {
 
     function pointerMove(event: PointerEvent) {
       if (!pointer) {
-        if (!current.current.choosingPoint) setHoveredFlowId(flowAt(event)?.id ?? null)
+        if (!current.current.choosingPoint) {
+          const hit = flowAt(event)
+          setHoveredFlow((previous) => previous?.id === hit?.id && previous?.routeId === hit?.routeId
+            ? previous : hit ? { id: hit.id, routeId: hit.routeId } : null)
+        }
         return
       }
       if (pointer.id !== event.pointerId) return
@@ -272,8 +223,9 @@ export function Viewer(props: ViewerProps) {
       pointer = null
       if (moved || !asset) return
       if (!current.current.choosingPoint) {
-        const flow = flowAt(event)
-        if (flow) current.current.onFlowClick(flow)
+        const hit = flowAt(event)
+        const flow = hit && current.current.flows.find((item) => item.id === hit.id)
+        if (flow) current.current.onFlowClick(flow, hit.routeId)
         return
       }
       aimRay(event)
@@ -299,8 +251,19 @@ export function Viewer(props: ViewerProps) {
     function flowAt(event: PointerEvent) {
       if (!drawnFlows.length) return undefined
       aimRay(event)
-      const [hit] = raycaster.intersectObjects(drawnFlows.map((flow) => flow.line), false)
-      return hit && current.current.flows.find((flow) => flow.id === hit.object.userData.flowId)
+      const hits = raycaster.intersectObjects(drawnFlows.flatMap((flow) => [flow.line, flow.arrow]), false)
+      let closest: SceneFlow | undefined
+      let distance = Infinity
+      for (const hit of hits) {
+        const onLine = 'pointOnLine' in hit && hit.pointOnLine instanceof THREE.Vector3
+        projected.copy(onLine ? hit.pointOnLine as THREE.Vector3 : hit.point).project(camera)
+        const offset = Math.hypot((projected.x - ndc.x) * width, (projected.y - ndc.y) * height)
+        if (offset < distance) {
+          closest = hit.object.userData.sceneFlow as SceneFlow
+          distance = offset
+        }
+      }
+      return closest
     }
 
     function pointerCancel() {
@@ -308,24 +271,27 @@ export function Viewer(props: ViewerProps) {
     }
 
     function removeHover() {
-      setHoveredFlowId(null)
+      setHoveredFlow(null)
     }
 
     function syncFlows() {
-      const { flows, points, selectedFlow, selectedPoint } = current.current
+      const { flows, points, processRoutes, selectedRoute, selectedFlow, selectedPoint } = current.current
       const selectedId = selectedFlow?.id ?? null
-      const changed = flows !== previousFlows || points !== previousPoints
+      const routeId = selectedRoute?.id
+      const changed = flows !== previousFlows || points !== previousPoints || processRoutes !== previousRoutes
       if (changed) {
         disposeSceneFlows(drawnFlows)
-        drawnFlows = makeSceneFlows(flows, points, sceneScale)
+        drawnFlows = makeSceneFlows(flows, points, sceneScale, processRoutes)
         for (const flow of drawnFlows) scene.add(flow.line, flow.arrow)
         previousFlows = flows
         previousPoints = points
+        previousRoutes = processRoutes
       }
-      if (changed || selectedId !== previousSelectedFlow || selectedPoint !== previousSelectedPoint) {
-        highlightSceneFlows(drawnFlows, selectedId, selectedPoint)
+      if (changed || selectedId !== previousSelectedFlow || selectedPoint !== previousSelectedPoint || routeId !== previousRouteId) {
+        highlightSceneFlows(drawnFlows, selectedId, selectedPoint, routeId)
         previousSelectedFlow = selectedId
         previousSelectedPoint = selectedPoint
+        previousRouteId = routeId
         needsRender = true
       }
     }
@@ -340,7 +306,7 @@ export function Viewer(props: ViewerProps) {
       if (visible) {
         const x = (projected.x / 2 + 0.5) * width
         const y = (0.5 - projected.y / 2) * height
-        if (marker.classList.contains('scene-point-info')) {
+        if (marker.classList.contains('scene-point-info') || marker.classList.contains('scene-flow-label')) {
           const left = THREE.MathUtils.clamp(x - marker.offsetWidth / 2, 8, Math.max(8, width - marker.offsetWidth - 8))
           const top = THREE.MathUtils.clamp(y - marker.offsetHeight - 8, 8, Math.max(8, height - marker.offsetHeight - 8))
           marker.style.transform = `translate(${left}px, ${top}px)`
@@ -372,6 +338,13 @@ export function Viewer(props: ViewerProps) {
         if (keyboard.size) walk(delta)
       }
       if (needsRender) {
+        camera.updateMatrixWorld()
+        const viewHeight = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
+        for (const { arrow } of drawnFlows) {
+          const depth = -projected.copy(arrow.position).applyMatrix4(camera.matrixWorldInverse).z
+          const worldLimit = 24 * viewHeight * Math.max(camera.near, depth) / height
+          arrow.scale.setScalar(Math.min(1, worldLimit / arrow.geometry.parameters.height))
+        }
         renderer.render(scene, camera)
         needsRender = false
       }
@@ -379,7 +352,7 @@ export function Viewer(props: ViewerProps) {
         for (const point of current.current.points) placeMarker(point.id, point.position)
         const draft = current.current.draftPosition
         if (draft) placeMarker('draft', draft)
-        for (const flow of drawnFlows) placeMarker(`flow-${flow.id}`, flow.labelPosition)
+        for (const flow of drawnFlows) placeMarker(`flow-${flow.key}`, flow.labelPosition)
       }
       frame = requestAnimationFrame(render)
     }
@@ -404,8 +377,6 @@ export function Viewer(props: ViewerProps) {
       root.removeEventListener('blur', stopWalking)
       window.removeEventListener('keyup', keyUp)
       window.removeEventListener('blur', stopWalking)
-      draco.dispose()
-      ktx2.dispose()
       disposeSceneFlows(drawnFlows)
       if (asset) disposeAsset(asset)
       renderer.dispose()
@@ -415,7 +386,7 @@ export function Viewer(props: ViewerProps) {
   }, [props.url])
 
   return (
-    <div ref={stage} className={`stage ${props.choosingPoint ? 'stage-picking' : ''} ${hoveredFlowId ? 'stage-flow-hover' : ''}`}
+    <div ref={stage} className={`stage ${props.choosingPoint ? 'stage-picking' : ''} ${hoveredFlow ? 'stage-flow-hover' : ''}`}
       tabIndex={0} aria-label="3D-сцена. Перетаскивание поворачивает камеру. W, A, S, D перемещают её.">
       <div className="canvas-host" ref={canvasHost} />
       {props.points.map((point) => {
@@ -436,10 +407,11 @@ export function Viewer(props: ViewerProps) {
               <button type="button" className="button button-quiet" aria-label="Свернуть точку"
                 onClick={() => props.onPointClick(point)}><X size={17} /></button>
             </div>
-            <p>{point.description}</p>
+            <PointDetails modelId={props.modelId} point={point} />
           </div>
         }
         return <button key={point.id} ref={trackMarker} type="button" className={`scene-marker scene-marker-${point.node_type} ${props.selectedPoint === point.id
+          || props.selectedRoute?.pathIds.includes(point.id)
           || props.selectedFlow?.source_id === point.id || props.selectedFlow?.target_id === point.id ? 'scene-marker-active' : ''}`}
           title={`№ ${point.number} · ${point.title}`} aria-label={`Точка № ${point.number} · ${point.title}`}
           onClick={() => props.onPointClick(point)}>
@@ -451,12 +423,18 @@ export function Viewer(props: ViewerProps) {
         else markerElements.current.delete('draft')
       }} className="scene-marker scene-marker-draft" aria-hidden="true">+</span>}
       {labeledFlow && !props.choosingPoint && <div ref={(element) => {
-        const key = `flow-${labeledFlow.id}`
+        const key = `flow-${sceneFlowKey(labeledFlow.id, labeledRoute?.id)}`
         if (element) markerElements.current.set(key, element)
         else markerElements.current.delete(key)
       }} className="scene-flow-label">
-        <span>{flowNotation[labeledFlow.kind].label} поток</span>
+        <span>{labeledRoute?.label ?? `${flowNotation[labeledFlow.kind].label} поток`}</span>
         <strong>{labeledFlow.label}</strong>
+      </div>}
+      {sceneRoutes.length > 1 && !props.choosingPoint && <div className="scene-process-legend" aria-label="Маршруты на 3D-модели">
+        {sceneRoutes.map(({ route, flow }) => <button type="button" key={route.id} aria-pressed={props.selectedRoute?.id === route.id}
+          onClick={() => { setHoveredFlow(null); props.onFlowClick(flow, route.id) }}>
+          <span className="process-color" style={{ backgroundColor: route.color }} aria-hidden="true" />{route.label}
+        </button>)}
       </div>}
     </div>
   )

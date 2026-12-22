@@ -1,31 +1,40 @@
-import { Plus } from 'lucide-react'
-import { flowNotation } from './types'
+import { GitBranch, LayoutGrid, Maximize, Minimize, MousePointer2, Scan, ZoomIn, ZoomOut } from 'lucide-react'
 import type { FlowKind } from './types'
 
-const flowKinds = ['material', 'information'] as const
-
-export function FlowTools({ disabled, hasNodes, activeKind, onArrow, onEntity }: {
+export function FlowTools({ disabled, hasNodes, activeKind, expanded, zoom, processMaps, onMove, onArrange, onFit, onZoomIn, onZoomOut, onExpand }: {
   disabled: boolean
   hasNodes: boolean
   activeKind: FlowKind | undefined
-  onArrow: (kind: FlowKind) => void
-  onEntity: () => void
+  expanded: boolean
+  zoom: number
+  processMaps?: { id: string; count: number }
+  onMove: () => void
+  onArrange: () => void
+  onFit: () => void
+  onZoomIn: () => void
+  onZoomOut: () => void
+  onExpand: () => void
 }) {
   return <div className="flow-tools" role="group" aria-label="Инструменты схемы">
-    {flowKinds.map((kind) => {
-      const notation = flowNotation[kind]
-      return <button key={kind} type="button" className="button flow-tool"
-        disabled={disabled || !hasNodes} aria-pressed={kind === activeKind}
-        title={`Добавить ${notation.label.toLowerCase()} поток`} onClick={() => onArrow(kind)}>
-        <svg viewBox="0 0 30 16" width="30" height="16" style={{ color: notation.color }} aria-hidden="true">
-          <path d="M1 8h23" stroke="currentColor" strokeWidth="2" strokeDasharray={notation.dashed ? '4 3' : undefined} />
-          <path d="m22 3 7 5-7 5Z" fill="currentColor" />
-        </svg>
-        {notation.label} поток
-      </button>
-    })}
-    <button type="button" className="button flow-tool" disabled={disabled} onClick={onEntity}>
-      <Plus size={16} aria-hidden="true" /> Добавить сущность
+    <button type="button" className="button flow-tool" disabled={disabled && !activeKind} aria-pressed={!activeKind} onClick={onMove}>
+      <MousePointer2 size={16} /> Выбор
+    </button>
+    <button type="button" className="button flow-tool" disabled={disabled || !hasNodes} onClick={onArrange}>
+      <LayoutGrid size={16} aria-hidden="true" /> Авторасстановка
+    </button>
+    <span className="vsm-toolbar-divider" />
+    <button type="button" className="button flow-tool" title="Уменьшить масштаб" aria-label="Уменьшить масштаб" onClick={onZoomOut}><ZoomOut size={17} /></button>
+    <span className="vsm-zoom-value" aria-label={`Масштаб ${zoom}%`}>{zoom}%</span>
+    <button type="button" className="button flow-tool" title="Увеличить масштаб" aria-label="Увеличить масштаб" onClick={onZoomIn}><ZoomIn size={17} /></button>
+    <button type="button" className="button flow-tool" title="Показать всю схему" aria-label="Показать всю схему" onClick={onFit}><Scan size={17} /></button>
+    {processMaps && <button type="button" className="button flow-tool" aria-controls={processMaps.id}
+      onClick={() => {
+        const maps = document.getElementById(processMaps.id)
+        maps?.scrollIntoView({ block: 'start' })
+        maps?.focus({ preventScroll: true })
+      }}><GitBranch size={16} aria-hidden="true" /> Маршруты ({processMaps.count})</button>}
+    <button type="button" className="button flow-tool vsm-expand-tool" onClick={onExpand}>
+      {expanded ? <Minimize size={17} /> : <Maximize size={17} />} {expanded ? 'Свернуть' : 'На весь экран'}
     </button>
   </div>
 }

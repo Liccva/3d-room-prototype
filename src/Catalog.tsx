@@ -1,12 +1,13 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
-  ArrowLeft, ArrowUpRight, Box, Building2, ChevronRight, CircleAlert, DoorOpen, LoaderCircle, Plus,
+  ArrowLeft, ArrowUpRight, Box, Building2, ChevronRight, CircleAlert, LoaderCircle, Plus,
 } from 'lucide-react'
 import { request } from './api'
 import { DeleteConfirmation } from './DeleteConfirmation'
 import { FlowPanel } from './FlowPanel'
 import { RecordTitle } from './RecordTitle'
+import { RoomPreview } from './RoomPreview'
 import { flowBoundaries, unassignedFlowEnd } from './types'
 import type { Enterprise, EnterpriseSummary, Flow, FlowNode, RoomSummary } from './types'
 
@@ -260,8 +261,7 @@ export function EnterprisePage({ enterpriseId }: { enterpriseId: string }) {
       {data.rooms.length === 0 ? <p className="catalog-status">В карточке пока нет помещений.</p>
         : <div className="catalog-grid">
           {data.rooms.map((room) => <a className="catalog-card room-card" key={room.id} href={`#/rooms/${room.id}`}>
-            {room.model?.preview_url ? <img className="catalog-preview" src={room.model.preview_url} alt="" />
-              : <div className="catalog-preview catalog-preview-empty"><DoorOpen size={29} strokeWidth={1.6} /></div>}
+            <RoomPreview key={room.model?.id} model={room.model} />
             <div className="catalog-room-label">
               <div className="catalog-card-text">
                 <h3>{room.name}</h3>

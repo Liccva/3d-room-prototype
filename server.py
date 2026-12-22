@@ -14,11 +14,13 @@ import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, FiniteFloat, StringConstraints
+from PIL import Image
+from pydantic import BaseModel, Field, FiniteFloat, StringConstraints, model_validator
 from photo_archive import MAX_ARCHIVE_BYTES, check_photo_archive
 from dfd import (
-    ENTITY_FIELDS, FLOW_FIELDS, OWNERS, SCHEMA, NodeType, Scope, diagram_nodes,
-    entities, migrate_flows, point_payload, remove_node_flows, valid_flow_nodes,
+    ANNOTATION_TYPES, ENTITY_FIELDS, FLOW_FIELDS, OWNERS, SCHEMA, NodeType, PointNodeType, Scope, diagram_nodes,
+    entities, entity_payload, flow_payload, migrate_diagram_layout, migrate_flows, migrate_vsm_entities,
+    point_payload, remove_node_flows, valid_flow_nodes,
 )
 
 
@@ -27,6 +29,7 @@ DATA = Path(os.environ.get("ROOM3D_DATA_DIR", str(ROOT / "data"))).resolve()
 DIST = Path(os.environ.get("ROOM3D_DIST_DIR", str(ROOT / "dist"))).resolve()
 MAX_MODEL_BYTES = int(os.environ.get("ROOM3D_MAX_MODEL_BYTES", 1024**3))
 MAX_METADATA_BYTES = 64 * 1024**2
+MAX_PREVIEW_BYTES = 1024**2
 DEFAULT_ENTERPRISE = "ugntu"
 DEFAULT_ROOM = "factory"
 
@@ -40,11 +43,48 @@ class CameraPose(BaseModel):
     target: Vector
 
 
+MetricNumber = Annotated[FiniteFloat, Field(ge=0, le=1_000_000_000)]
+
+
+class OperationMetrics(BaseModel):
+    cycle_seconds: MetricNumber | None = None
+    changeover_minutes: MetricNumber | None = None
+    output_hour: MetricNumber | None = None
+    operators: Annotated[int, Field(ge=0, le=1000000)] | None = None
+    waiting_minutes: MetricNumber | None = None
+    inventory_units: MetricNumber | None = None
+    uptime_percent: Annotated[FiniteFloat, Field(ge=0, le=100)] | None = None
+    scrap_percent: Annotated[FiniteFloat, Field(ge=0, le=100)] | None = None
+    cost_per_unit: MetricNumber | None = None
+    takt_seconds: MetricNumber | None = None
+    demand_per_day: MetricNumber | None = None
+
+
+class TimelineStep(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    waiting_minutes: MetricNumber | None = None
+    processing_minutes: MetricNumber | None = None
+
+
+class FlowMetric(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
+    value: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
+    unit: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20)] = ""
+
+
+class ImprovementPractice(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    result: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
 class PointFields(BaseModel):
     number: Annotated[int, Field(gt=0, le=999999, strict=True)]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-    node_type: NodeType = "process"
+    node_type: PointNodeType = "process"
+    metrics: OperationMetrics = Field(default_factory=OperationMetrics)
+    practices: list[ImprovementPractice] = Field(default_factory=list, max_length=20)
 
 
 class PointInput(PointFields):
@@ -58,10 +98,36 @@ class FlowInput(BaseModel):
     target_id: Identifier
     kind: Literal["material", "information"]
     label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    notation: Literal["transfer", "push", "pull", "fifo", "shipment", "manual", "electronic", "kanban"] | None = None
+    metrics: list[FlowMetric] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def check_notation(self):
+        if self.notation is not None:
+            information = self.notation in {"manual", "electronic", "kanban"}
+            if information != (self.kind == "information"):
+                raise ValueError("Обозначение стрелки не соответствует типу потока.")
+        return self
+
+
+class DiagramPosition(BaseModel):
+    x: FiniteFloat
+    y: FiniteFloat
+
+
+class DiagramNodePosition(DiagramPosition):
+    width: Annotated[FiniteFloat, Field(gt=0)] | None = None
+    height: Annotated[FiniteFloat, Field(gt=0)] | None = None
 
 
 class FlowCreate(FlowInput):
     request_id: UUID
+    waypoint: DiagramPosition | None = None
+    waypoints: list[DiagramPosition] | None = Field(default=None, max_length=128)
+
+
+class DiagramRouteInput(BaseModel):
+    points: list[DiagramPosition] = Field(max_length=128)
 
 
 class CatalogInput(BaseModel):
@@ -71,6 +137,19 @@ class CatalogInput(BaseModel):
 class EntityInput(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     node_type: NodeType
+    metrics: OperationMetrics = Field(default_factory=OperationMetrics)
+    timeline: list[TimelineStep] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def check_timeline(self):
+        if self.timeline and self.node_type != "timeline":
+            raise ValueError("Этапы времени доступны для временной шкалы.")
+        return self
+
+
+class DiagramLayoutInput(BaseModel):
+    positions: dict[Identifier, DiagramNodePosition]
+    initial_positions: dict[Identifier, DiagramNodePosition] = Field(default_factory=dict)
 
 
 @contextmanager
@@ -132,6 +211,16 @@ async def lifespan(_app: FastAPI):
                 UNIQUE (model_id, request_id)
             );
             CREATE UNIQUE INDEX IF NOT EXISTS points_model_id_id ON points (model_id, id);
+            CREATE TABLE IF NOT EXISTS point_media (
+                id TEXT PRIMARY KEY,
+                point_id TEXT NOT NULL REFERENCES points (id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (point_id, request_id)
+            );
             CREATE TABLE IF NOT EXISTS flows (
                 id TEXT PRIMARY KEY,
                 model_id TEXT NOT NULL REFERENCES models (id),
@@ -176,10 +265,12 @@ async def lifespan(_app: FastAPI):
             )
             connection.execute("INSERT INTO room3d_migrations VALUES ('catalog')")
         migrate_flows(connection)
+        migrate_vsm_entities(connection)
+        migrate_diagram_layout(connection)
     yield
 
 
-app = FastAPI(title="Room3D", lifespan=lifespan)
+app = FastAPI(title="Производственный обзор", lifespan=lifespan)
 
 
 def current_model(connection, room_id: str):
@@ -234,10 +325,14 @@ def remove_room_data(connection, room_id: str):
     model_ids = [row[0] for row in connection.execute(room_models, (room_id,))]
     photos = [row[0] for row in connection.execute("SELECT id FROM photo_sets WHERE room_id = ?", (room_id,))]
     point_ids = f"SELECT id FROM points WHERE model_id IN ({room_models})"
+    media_ids = [row[0] for row in connection.execute(
+        f"SELECT id FROM point_media WHERE point_id IN ({point_ids})", (room_id,)
+    )]
     connection.execute(
         f"DELETE FROM dfd_flows WHERE source_id IN ({point_ids}) OR target_id IN ({point_ids})",
         (room_id, room_id),
     )
+    connection.execute(f"DELETE FROM diagram_positions WHERE node_id IN ({point_ids})", (room_id,))
     remove_node_flows(connection, room_id)
     connection.execute(f"DELETE FROM points WHERE model_id IN ({room_models})", (room_id,))
     connection.execute(f"DELETE FROM models WHERE id IN ({room_models})", (room_id,))
@@ -245,7 +340,7 @@ def remove_room_data(connection, room_id: str):
     connection.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
     return [(model_id, suffix) for model_id in model_ids for suffix in ("glb", "webp")] + [
         (photo_id, "zip") for photo_id in photos
-    ]
+    ] + [(media_id, "media") for media_id in media_ids]
 
 
 def remove_room_files(files):
@@ -546,6 +641,42 @@ def get_model_preview(model_id: str):
     return FileResponse(path, media_type="image/webp")
 
 
+def encode_model_preview(incoming: Path, converted: Path):
+    with Image.open(incoming, formats=["PNG"]) as image:
+        if not (0 < image.width <= 1280 and 0 < image.height <= 720):
+            raise ValueError("Недопустимый размер предпросмотра модели.")
+        image.convert("RGB").save(converted, "WEBP", quality=85)
+
+
+@app.put("/api/models/{model_id}/preview", status_code=204)
+async def upload_model_preview(model_id: str, request: Request):
+    path = DATA / f"{model_id}.webp"
+    with database() as connection:
+        require_current_model(connection, model_id)
+        if path.is_file():
+            return Response(status_code=204)
+
+    upload_id = uuid4().hex
+    incoming = DATA / f"{upload_id}.preview.part"
+    converted = DATA / f"{upload_id}.webp.part"
+    try:
+        await store_request_body(request, incoming, MAX_PREVIEW_BYTES, "Изображение предпросмотра слишком большое.")
+        try:
+            await anyio.to_thread.run_sync(encode_model_preview, incoming, converted)
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            raise HTTPException(422, "Выберите читаемое изображение предпросмотра в формате PNG.") from error
+
+        with database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            require_current_model(connection, model_id)
+            if not path.is_file():
+                converted.replace(path)
+        return Response(status_code=204)
+    finally:
+        incoming.unlink(missing_ok=True)
+        converted.unlink(missing_ok=True)
+
+
 @app.get("/api/models/{model_id}/points")
 def get_points(model_id: str):
     with database() as connection:
@@ -601,16 +732,131 @@ def delete_point(model_id: str, point_id: str):
     with database() as connection:
         connection.execute("BEGIN IMMEDIATE")
         require_current_model(connection, model_id)
+        media_ids = [row[0] for row in connection.execute(
+            "SELECT point_media.id FROM point_media JOIN points ON points.id = point_media.point_id "
+            "WHERE points.model_id = ? AND points.id = ?", (model_id, point_id)
+        )]
         row = connection.execute("DELETE FROM points WHERE model_id = ? AND id = ?", (model_id, point_id))
         if row.rowcount:
             remove_node_flows(connection, point_id)
+    remove_room_files([(media_id, "media") for media_id in media_ids])
+    return Response(status_code=204)
+
+
+MEDIA_FIELDS = "id, filename, content_type, size, created_at"
+MEDIA_LIMIT = 100 * 1024**2
+
+
+def require_point(connection, model_id: str, point_id: str):
+    if not connection.execute("SELECT 1 FROM points WHERE model_id = ? AND id = ?", (model_id, point_id)).fetchone():
+        raise HTTPException(404, "Точка не найдена.")
+
+
+def media_details(model_id, point_id, row):
+    return {**dict(row), "url": f"/api/models/{model_id}/points/{point_id}/media/{row['id']}/file"}
+
+
+def check_point_media(path: Path, filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    image_types = {".jpg": ("JPEG", "image/jpeg"), ".jpeg": ("JPEG", "image/jpeg"),
+                   ".png": ("PNG", "image/png"), ".webp": ("WEBP", "image/webp")}
+    if suffix in image_types:
+        expected, content_type = image_types[suffix]
+        try:
+            with Image.open(path) as photo:
+                if photo.format != expected:
+                    raise ValueError("Формат фотографии не соответствует расширению.")
+                photo.verify()
+            return content_type
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            raise HTTPException(422, "Не удалось прочитать фотографию.") from error
+    with path.open("rb") as video:
+        header = video.read(4096)
+    if suffix == ".mp4" and len(header) >= 12 and header[4:8] == b"ftyp":
+        return "video/mp4"
+    if suffix == ".webm" and header.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in header:
+        return "video/webm"
+    raise HTTPException(422, "Выберите фотографию JPEG, PNG, WebP или видео MP4, WebM.")
+
+
+@app.get("/api/models/{model_id}/points/{point_id}/media")
+def list_point_media(model_id: str, point_id: str):
+    with database() as connection:
+        require_point(connection, model_id, point_id)
+        rows = connection.execute(f"SELECT {MEDIA_FIELDS} FROM point_media WHERE point_id = ? ORDER BY rowid", (point_id,)).fetchall()
+    return [media_details(model_id, point_id, row) for row in rows]
+
+
+@app.post("/api/models/{model_id}/points/{point_id}/media", status_code=201)
+async def upload_point_media(model_id: str, point_id: str, request: Request,
+                             filename: Annotated[str, Query(min_length=1, max_length=255)], request_id: UUID):
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    keys = (point_id, str(request_id))
+    find_previous = f"SELECT {MEDIA_FIELDS} FROM point_media WHERE point_id = ? AND request_id = ?"
+    with database() as connection:
+        require_current_model(connection, model_id)
+        require_point(connection, model_id, point_id)
+        previous = connection.execute(find_previous, keys).fetchone()
+        if previous is not None:
+            return media_details(model_id, point_id, previous)
+    media_id = uuid4().hex
+    incoming = DATA / f"{media_id}.part"
+    destination = DATA / f"{media_id}.media"
+    try:
+        size = await store_request_body(request, incoming, MEDIA_LIMIT, "Размер файла превышает 100 МБ.")
+        content_type = await anyio.to_thread.run_sync(check_point_media, incoming, name)
+        created_at = datetime.now(timezone.utc).isoformat()
+        with database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            require_current_model(connection, model_id)
+            require_point(connection, model_id, point_id)
+            previous = connection.execute(find_previous, keys).fetchone()
+            if previous is not None:
+                return media_details(model_id, point_id, previous)
+            incoming.replace(destination)
+            try:
+                connection.execute("INSERT INTO point_media VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                   (media_id, *keys, name, content_type, size, created_at))
+                connection.commit()
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+        return media_details(model_id, point_id, dict(id=media_id, filename=name, content_type=content_type,
+                                                       size=size, created_at=created_at))
+    finally:
+        incoming.unlink(missing_ok=True)
+
+
+@app.get("/api/models/{model_id}/points/{point_id}/media/{media_id}/file")
+def get_point_media_file(model_id: str, point_id: str, media_id: str):
+    with database() as connection:
+        require_point(connection, model_id, point_id)
+        row = connection.execute("SELECT content_type FROM point_media WHERE point_id = ? AND id = ?", (point_id, media_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Файл не найден.")
+    path = DATA / f"{media_id}.media"
+    if not path.is_file():
+        raise HTTPException(404, "Файл не найден.")
+    return FileResponse(path, media_type=row["content_type"], headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.delete("/api/models/{model_id}/points/{point_id}/media/{media_id}", status_code=204)
+def delete_point_media(model_id: str, point_id: str, media_id: str):
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        require_current_model(connection, model_id)
+        require_point(connection, model_id, point_id)
+        removed = connection.execute("DELETE FROM point_media WHERE point_id = ? AND id = ?", (point_id, media_id)).rowcount
+    if removed:
+        remove_room_files([(media_id, "media")])
     return Response(status_code=204)
 
 
 def check_flow_endpoints(connection, scope: Scope, scope_id: str, flow: FlowInput):
     if flow.source_id == flow.target_id:
         raise HTTPException(422, "Выберите два разных узла.")
-    ids = {node["id"] for node in diagram_nodes(connection, scope, scope_id)}
+    ids = {node["id"] for node in diagram_nodes(connection, scope, scope_id)
+           if node["node_type"] not in ANNOTATION_TYPES}
     if not valid_flow_nodes(ids, flow.source_id, flow.target_id):
         raise HTTPException(422, "Выберите узлы этой схемы.")
 
@@ -636,6 +882,113 @@ def get_diagram_nodes(scope: Scope, scope_id: str):
         return diagram_nodes(connection, scope, scope_id)
 
 
+@app.get("/api/{scope}/{scope_id}/layout")
+def get_diagram_layout(scope: Scope, scope_id: str):
+    owner = OWNERS[scope]
+    with database() as connection:
+        require_diagram(connection, scope, scope_id)
+        ids = {node["id"] for node in diagram_nodes(connection, scope, scope_id)}
+        rows = connection.execute(
+            f"SELECT node_id, x, y, width, height FROM diagram_positions WHERE {owner} = ?", (scope_id,)
+        )
+        return {row["node_id"]: {key: row[key] for key in ("x", "y", "width", "height") if row[key] is not None}
+                for row in rows if row["node_id"] in ids}
+
+
+@app.put("/api/{scope}/{scope_id}/layout", status_code=204)
+def save_diagram_layout(scope: Scope, scope_id: str, data: DiagramLayoutInput):
+    owner = OWNERS[scope]
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        require_flow_scope(connection, scope, scope_id)
+        ids = {node["id"] for node in diagram_nodes(connection, scope, scope_id)}
+        if not data.positions.keys() <= ids:
+            raise HTTPException(422, "Выберите объекты этой схемы.")
+        connection.executemany(
+            f"INSERT INTO diagram_positions ({owner}, node_id, x, y, width, height) VALUES (?, ?, ?, ?, ?, ?) "
+            f"ON CONFLICT ({owner}, node_id) DO NOTHING",
+            [(scope_id, node_id, pos.x, pos.y, pos.width, pos.height) for node_id, pos in data.initial_positions.items() if node_id in ids],
+        )
+        connection.executemany(
+            f"INSERT INTO diagram_positions ({owner}, node_id, x, y, width, height) VALUES (?, ?, ?, ?, ?, ?) "
+            f"ON CONFLICT ({owner}, node_id) DO UPDATE SET x = excluded.x, y = excluded.y, "
+            "width = COALESCE(excluded.width, diagram_positions.width), "
+            "height = COALESCE(excluded.height, diagram_positions.height)",
+            [(scope_id, node_id, pos.x, pos.y, pos.width, pos.height) for node_id, pos in data.positions.items()],
+        )
+    return Response(status_code=204)
+
+
+@app.delete("/api/{scope}/{scope_id}/layout", status_code=204)
+def reset_diagram_layout(scope: Scope, scope_id: str):
+    owner = OWNERS[scope]
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        require_flow_scope(connection, scope, scope_id)
+        connection.execute(f"DELETE FROM diagram_positions WHERE {owner} = ?", (scope_id,))
+        connection.execute(f"DELETE FROM diagram_edge_routes WHERE {owner} = ?", (scope_id,))
+    return Response(status_code=204)
+
+
+def require_route_flow(connection, scope: Scope, scope_id: str, flow_id: str):
+    flow = connection.execute("SELECT * FROM dfd_flows WHERE id = ?", (flow_id,)).fetchone()
+    if flow is not None and flow[OWNERS[scope]] == scope_id:
+        return
+    if flow is not None and scope == "models" and flow["enterprise_id"]:
+        room = connection.execute(
+            "SELECT rooms.id, rooms.enterprise_id FROM room_models JOIN rooms ON rooms.id = room_models.room_id "
+            "WHERE room_models.model_id = ?", (scope_id,)
+        ).fetchone()
+        if room is not None and room["enterprise_id"] == flow["enterprise_id"]:
+            ids = {room["id"], *(row[0] for row in connection.execute("SELECT id FROM points WHERE model_id = ?", (scope_id,)))}
+            if flow["source_id"] in ids or flow["target_id"] in ids:
+                return
+    raise HTTPException(404, "Связь этой схемы не найдена.")
+
+
+def store_edge_route(connection, scope: Scope, scope_id: str, flow_id: str, points: list[DiagramPosition]):
+    owner = OWNERS[scope]
+    if not points:
+        connection.execute(f"DELETE FROM diagram_edge_routes WHERE {owner} = ? AND flow_id = ?", (scope_id, flow_id))
+        return
+    connection.execute(
+        f"INSERT INTO diagram_edge_routes ({owner}, flow_id, x, y, points_json) VALUES (?, ?, ?, ?, ?) "
+        f"ON CONFLICT ({owner}, flow_id) DO UPDATE SET x = excluded.x, y = excluded.y, points_json = excluded.points_json",
+        (scope_id, flow_id, points[0].x, points[0].y, json.dumps([point.model_dump() for point in points])),
+    )
+
+
+@app.get("/api/{scope}/{scope_id}/routes")
+def get_diagram_routes(scope: Scope, scope_id: str):
+    owner = OWNERS[scope]
+    with database() as connection:
+        require_diagram(connection, scope, scope_id)
+        rows = connection.execute(f"SELECT flow_id, x, y, points_json FROM diagram_edge_routes WHERE {owner} = ?", (scope_id,))
+        return {row["flow_id"]: {"x": row["x"], "y": row["y"], "points": json.loads(row["points_json"])
+                if row["points_json"] else [{"x": row["x"], "y": row["y"]}]} for row in rows}
+
+
+@app.put("/api/{scope}/{scope_id}/routes/{flow_id}", status_code=204)
+def save_diagram_route(scope: Scope, scope_id: str, flow_id: str, route: DiagramRouteInput | DiagramPosition):
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        require_flow_scope(connection, scope, scope_id)
+        require_route_flow(connection, scope, scope_id, flow_id)
+        store_edge_route(connection, scope, scope_id, flow_id, route.points if isinstance(route, DiagramRouteInput) else [route])
+    return Response(status_code=204)
+
+
+@app.delete("/api/{scope}/{scope_id}/routes/{flow_id}", status_code=204)
+def reset_diagram_route(scope: Scope, scope_id: str, flow_id: str):
+    owner = OWNERS[scope]
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        require_flow_scope(connection, scope, scope_id)
+        require_route_flow(connection, scope, scope_id, flow_id)
+        connection.execute(f"DELETE FROM diagram_edge_routes WHERE {owner} = ? AND flow_id = ?", (scope_id, flow_id))
+    return Response(status_code=204)
+
+
 @app.get("/api/{scope}/{scope_id}/entities")
 def get_entities(scope: Scope, scope_id: str):
     with database() as connection:
@@ -651,8 +1004,9 @@ def create_entity(scope: Scope, scope_id: str, data: EntityInput):
         connection.execute("BEGIN IMMEDIATE")
         require_flow_scope(connection, scope, scope_id)
         connection.execute(
-            f"INSERT INTO dfd_entities (id, {owner}, title, node_type) VALUES (?, ?, ?, ?)",
-            (entity_id, scope_id, data.title, data.node_type),
+            f"INSERT INTO dfd_entities (id, {owner}, title, node_type, metrics_json, timeline_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (entity_id, scope_id, data.title, data.node_type, data.metrics.model_dump_json(exclude_none=True),
+             json.dumps([step.model_dump() for step in data.timeline])),
         )
     return {"id": entity_id, "origin": "entity", **data.model_dump()}
 
@@ -663,13 +1017,21 @@ def update_entity(scope: Scope, scope_id: str, entity_id: str, data: EntityInput
     with database() as connection:
         connection.execute("BEGIN IMMEDIATE")
         require_flow_scope(connection, scope, scope_id)
+        metrics = data.metrics.model_dump_json(exclude_none=True) if "metrics" in data.model_fields_set else None
+        timeline = (json.dumps([step.model_dump() for step in data.timeline])
+                    if "timeline" in data.model_fields_set or data.node_type != "timeline" else None)
         row = connection.execute(
-            f"UPDATE dfd_entities SET title = ?, node_type = ? WHERE {owner} = ? AND id = ?",
-            (data.title, data.node_type, scope_id, entity_id),
-        )
-        if not row.rowcount:
+            f"UPDATE dfd_entities SET title = ?, node_type = ?, metrics_json = COALESCE(?, metrics_json), "
+            f"timeline_json = COALESCE(?, timeline_json) WHERE {owner} = ? AND id = ? RETURNING {ENTITY_FIELDS}",
+            (data.title, data.node_type, metrics, timeline, scope_id, entity_id),
+        ).fetchone()
+        if row is None:
             raise HTTPException(404, "Сущность не найдена.")
-    return {"id": entity_id, "origin": "entity", **data.model_dump()}
+        if data.node_type in ANNOTATION_TYPES and connection.execute(
+            "SELECT 1 FROM dfd_flows WHERE source_id = ? OR target_id = ?", (entity_id, entity_id)
+        ).fetchone():
+            raise HTTPException(409, "Сначала переместите связи на другой блок.")
+    return entity_payload(row)
 
 
 @app.delete("/api/{scope}/{scope_id}/entities/{entity_id}", status_code=204)
@@ -695,7 +1057,7 @@ def get_flows(scope: Scope, scope_id: str):
         if scope == "enterprises":
             ids = {node["id"] for node in diagram_nodes(connection, scope, scope_id)}
             rows = [row for row in rows if valid_flow_nodes(ids, row["source_id"], row["target_id"])]
-    return [dict(row) for row in rows]
+    return [flow_payload(row) for row in rows]
 
 
 @app.post("/api/{scope}/{scope_id}/flows", status_code=201)
@@ -708,16 +1070,20 @@ def create_flow(scope: Scope, scope_id: str, flow: FlowCreate):
             (scope_id, str(flow.request_id)),
         ).fetchone()
         if previous is not None:
-            return dict(previous)
+            return flow_payload(previous)
         require_flow_scope(connection, scope, scope_id)
         check_flow_endpoints(connection, scope, scope_id, flow)
         flow_id = uuid4().hex
         connection.execute(
-            f"INSERT INTO dfd_flows (id, {owner}, request_id, source_id, target_id, kind, label) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (flow_id, scope_id, str(flow.request_id), flow.source_id, flow.target_id, flow.kind, flow.label),
+            f"INSERT INTO dfd_flows (id, {owner}, request_id, source_id, target_id, kind, label, notation, metrics_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (flow_id, scope_id, str(flow.request_id), flow.source_id, flow.target_id, flow.kind, flow.label, flow.notation,
+             json.dumps([metric.model_dump() for metric in flow.metrics])),
         )
-    return {"id": flow_id, **flow.model_dump(exclude={"request_id"})}
+        points = flow.waypoints if flow.waypoints is not None else ([flow.waypoint] if flow.waypoint is not None else [])
+        if points:
+            store_edge_route(connection, scope, scope_id, flow_id, points)
+    return {"id": flow_id, **flow.model_dump(exclude={"request_id", "waypoint", "waypoints"})}
 
 
 @app.put("/api/{scope}/{scope_id}/flows/{flow_id}")
@@ -727,13 +1093,17 @@ def update_flow(scope: Scope, scope_id: str, flow_id: str, flow: FlowInput):
         connection.execute("BEGIN IMMEDIATE")
         require_flow_scope(connection, scope, scope_id)
         check_flow_endpoints(connection, scope, scope_id, flow)
+        metrics = json.dumps([metric.model_dump() for metric in flow.metrics]) if "metrics" in flow.model_fields_set else None
         row = connection.execute(
-            f"UPDATE dfd_flows SET source_id = ?, target_id = ?, kind = ?, label = ? WHERE {owner} = ? AND id = ?",
-            (flow.source_id, flow.target_id, flow.kind, flow.label, scope_id, flow_id),
-        )
-        if not row.rowcount:
+            f"UPDATE dfd_flows SET source_id = ?, target_id = ?, kind = ?, label = ?, "
+            "notation = CASE WHEN ? OR kind <> ? THEN ? ELSE notation END, metrics_json = COALESCE(?, metrics_json) "
+            f"WHERE {owner} = ? AND id = ? RETURNING {FLOW_FIELDS}",
+            (flow.source_id, flow.target_id, flow.kind, flow.label, "notation" in flow.model_fields_set,
+             flow.kind, flow.notation, metrics, scope_id, flow_id),
+        ).fetchone()
+        if row is None:
             raise HTTPException(404, "Связь не найдена.")
-    return {"id": flow_id, **flow.model_dump()}
+    return flow_payload(row)
 
 
 @app.delete("/api/{scope}/{scope_id}/flows/{flow_id}", status_code=204)

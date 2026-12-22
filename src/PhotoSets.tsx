@@ -24,7 +24,7 @@ function ShootingGuide() {
   return <section className="intake-guide" aria-labelledby="intake-guide-heading">
     <div className="catalog-section-header">
       <h2 id="intake-guide-heading">Как подготовить съёмку</h2>
-      <a href={marksPdf} download="Room3D-ABC.pdf" className="button button-outline">
+      <a href={marksPdf} download="Метки-ABC.pdf" className="button button-outline">
         <Download size={17} /> Скачать метки ABC
       </a>
     </div>
