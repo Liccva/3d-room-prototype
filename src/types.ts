@@ -167,6 +167,13 @@ export interface Model {
   preview_url: string | null
 }
 
+export interface PhotoBuild {
+  state: 'queued' | 'running' | 'ready' | 'completed' | 'candidate' | 'failed'
+  error: string | null
+  log_url: string | null
+  candidate_url: string | null
+}
+
 export interface PhotoSet {
   id: string
   filename: string
@@ -175,6 +182,8 @@ export interface PhotoSet {
   ac_m: number
   created_at: string
   url: string
+  build_enabled: boolean
+  build: PhotoBuild | null
 }
 
 export interface RoomSummary {

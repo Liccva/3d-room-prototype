@@ -675,7 +675,6 @@ function App() {
     <header className="topbar">
       <div className="topbar-content">
         <a href="#/enterprises" className="brand">Производственный обзор</a>
-        <div className="topbar-divider" />
         <a href="#/enterprises" className="topbar-section">Предприятия</a>
       </div>
     </header>

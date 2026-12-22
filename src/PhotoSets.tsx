@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { ArrowDown, Archive, ChevronRight, CircleAlert, CloudUpload, Download, LoaderCircle } from 'lucide-react'
 import { request } from './api'
 import { ResourceStatus, useResource } from './Catalog'
-import type { PhotoSet, Room } from './types'
+import type { PhotoBuild, PhotoSet, Room } from './types'
 
 const roomPhoto = new URL('./assets/intake-room.webp', import.meta.url).href
 const marksPhoto = new URL('./assets/intake-markers.webp', import.meta.url).href
@@ -12,6 +12,14 @@ const secondAngle = new URL('./assets/intake-angle-b.webp', import.meta.url).hre
 const marksPdf = new URL('./assets/markers-abc.pdf', import.meta.url).href
 
 const meters = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 12 })
+const buildLabels: Record<PhotoBuild['state'], string> = {
+  queued: 'Ожидает обработки',
+  running: 'Строится 3D-модель',
+  ready: 'Публикуется 3D-модель',
+  completed: 'Модель опубликована',
+  candidate: 'Модель не прошла проверку по фотографиям',
+  failed: 'Не удалось построить 3D-модель',
+}
 
 function parseMeters(value: string) {
   const trimmed = value.trim().replace(',', '.')
@@ -74,20 +82,29 @@ export function PhotoIntakePage({ roomId }: { roomId: string }) {
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [fieldErrors, setFieldErrors] = useState<{ ab?: string; ac?: string }>({})
   const [uploading, setUploading] = useState(false)
+  const [startingBuild, setStartingBuild] = useState<string | null>(null)
+  const [buildError, setBuildError] = useState('')
   const requestId = useRef<string | null>(null)
   const picker = useRef<HTMLInputElement>(null)
   const uploadTitle = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => {
     const abort = new AbortController()
-    request<PhotoSet[]>(endpoint, { signal: abort.signal })
-      .then((items) => {
+    let timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const items = await request<PhotoSet[]>(endpoint, { signal: abort.signal })
         if (!abort.signal.aborted) {
-          setSets((current) => [...current, ...items.filter((item) => !current.some((saved) => saved.id === item.id))])
+          setSets(items)
+          setLoadError('')
         }
-      })
-      .catch(() => { if (!abort.signal.aborted) setLoadError('Не удалось загрузить список фотокомплектов.') })
-    return () => abort.abort()
+      } catch {
+        if (!abort.signal.aborted) setLoadError('Не удалось загрузить список фотокомплектов.')
+      }
+      if (!abort.signal.aborted) timer = setTimeout(() => void refresh(), 5000)
+    }
+    void refresh()
+    return () => { abort.abort(); clearTimeout(timer) }
   }, [endpoint, loadAttempt])
 
   function changeField() {
@@ -135,6 +152,7 @@ export function PhotoIntakePage({ roomId }: { roomId: string }) {
         body: file,
       })
       setSets((items) => [saved, ...items.filter((item) => item.id !== saved.id)])
+      setLoadAttempt((step) => step + 1)
       setFile(null)
       setAb('')
       setAc('')
@@ -146,10 +164,24 @@ export function PhotoIntakePage({ roomId }: { roomId: string }) {
     }
   }
 
+  async function startBuild(photoId: string) {
+    if (startingBuild) return
+    setStartingBuild(photoId)
+    setBuildError('')
+    try {
+      const saved = await request<PhotoSet>(`${endpoint}/${photoId}/build`, { method: 'POST' })
+      setSets((items) => items.map((item) => item.id === saved.id ? saved : item))
+      setLoadAttempt((step) => step + 1)
+    } catch (issue) {
+      setBuildError(issue instanceof Error ? issue.message : 'Не удалось запустить построение модели.')
+    } finally {
+      setStartingBuild(null)
+    }
+  }
+
   if (!room) return <main className="page"><ResourceStatus error={roomError} retry={retryRoom}
     loading="Открываем страницу фотокомплекта…" /></main>
 
-  const latest = sets[0]
   return <main className="page intake-page">
     <div className="breadcrumb">
       <a href="#/enterprises">Предприятия</a><ChevronRight size={14} />
@@ -216,14 +248,27 @@ export function PhotoIntakePage({ roomId }: { roomId: string }) {
         </div>
         {error && <div className="error-message photo-form-error" role="alert"><CircleAlert size={18} /> {error}</div>}
       </form>
-      {latest && <div className="photo-summary" role="status">
+      {sets.map((item) => <div className="photo-summary" key={item.id}>
         <Archive size={20} />
         <div>
-          <strong>{latest.filename}</strong>
-          <p>Принят · {latest.photo_count} фото · AB {meters.format(latest.ab_m)} м · AC {meters.format(latest.ac_m)} м</p>
+          <strong>{item.filename}</strong>
+          <p>{item.photo_count} фото · AB {meters.format(item.ab_m)} м · AC {meters.format(item.ac_m)} м</p>
+          <p role="status">{item.build ? buildLabels[item.build.state] : 'Фотокомплект принят'}</p>
+          {item.build?.error && <p>{item.build.error}</p>}
         </div>
-        <a href={latest.url} download className="button button-outline"><Download size={16} /> Скачать ZIP</a>
-      </div>}
+        {item.build_enabled && (!item.build || ['failed', 'candidate'].includes(item.build.state)) &&
+          <button type="button" disabled={startingBuild !== null} className="button button-outline"
+            onClick={() => void startBuild(item.id)}>{item.build ? 'Повторить построение' : 'Построить 3D-модель'}</button>}
+        {item.build?.state === 'completed' && <a href={`#/rooms/${room.id}`} className="button button-primary">
+          К модели помещения <ChevronRight size={16} />
+        </a>}
+        {item.build?.candidate_url && <a href={item.build.candidate_url} download className="button button-outline">
+          <Download size={16} /> Скачать черновой GLB
+        </a>}
+        {item.build?.log_url && <a href={item.build.log_url} download className="button button-outline">Журнал</a>}
+        <a href={item.url} download className="button button-outline"><Download size={16} /> Скачать ZIP</a>
+      </div>)}
+      {buildError && <div className="error-message" role="alert"><CircleAlert size={18} /> {buildError}</div>}
       {loadError && <div className="photo-summary" role="alert">
         <span>{loadError}</span>
         <button type="button" className="button button-outline"

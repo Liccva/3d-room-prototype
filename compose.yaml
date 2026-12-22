@@ -1,0 +1,17 @@
+name: room3d-prototype
+
+services:
+  room3d:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ROOM3D_PORT:-8000}:8000"
+    environment:
+      ROOM3D_WALL_BUILDS: "1"
+    volumes:
+      - "${ROOM3D_HOST_DATA_DIR:-./data}:/data"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/enterprises', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s

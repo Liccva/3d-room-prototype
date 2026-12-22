@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field, FiniteFloat, StringConstraints, model_validator
 from photo_archive import MAX_ARCHIVE_BYTES, check_photo_archive
+from photo_builds import SCHEMA as PHOTO_BUILDS_SCHEMA, read_json, work_dir, write_json
 from dfd import (
     ANNOTATION_TYPES, ENTITY_FIELDS, FLOW_FIELDS, OWNERS, SCHEMA, NodeType, PointNodeType, Scope, diagram_nodes,
     entities, entity_payload, flow_payload, migrate_diagram_layout, migrate_flows, migrate_vsm_entities,
@@ -32,6 +33,7 @@ MAX_METADATA_BYTES = 64 * 1024**2
 MAX_PREVIEW_BYTES = 1024**2
 DEFAULT_ENTERPRISE = "ugntu"
 DEFAULT_ROOM = "factory"
+WALL_BUILDS = os.environ.get("ROOM3D_WALL_BUILDS") == "1"
 
 Vector = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]{1,48}$")]
@@ -252,6 +254,7 @@ async def lifespan(_app: FastAPI):
             """
         )
         connection.executescript(SCHEMA)
+        connection.executescript(PHOTO_BUILDS_SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
         if not connection.execute("SELECT 1 FROM room3d_migrations WHERE name = 'catalog'").fetchone():
             connection.execute("INSERT OR IGNORE INTO enterprises VALUES (?, ?)", (DEFAULT_ENTERPRISE, "УГНТУ"))
@@ -267,7 +270,11 @@ async def lifespan(_app: FastAPI):
         migrate_flows(connection)
         migrate_vsm_entities(connection)
         migrate_diagram_layout(connection)
-    yield
+    async with anyio.create_task_group() as tasks:
+        if WALL_BUILDS:
+            tasks.start_soon(wall_build_loop)
+        yield
+        tasks.cancel_scope.cancel()
 
 
 app = FastAPI(title="Производственный обзор", lifespan=lifespan)
@@ -379,6 +386,74 @@ def check_glb(path: Path, size: int):
                 raise ValueError(wrong_file)
     except (struct.error, UnicodeError, json.JSONDecodeError, AttributeError, TypeError) as error:
         raise ValueError(wrong_file) from error
+
+
+def insert_room_model(connection, room_id: str, model_id: str, name: str, size: int):
+    connection.execute(
+        "INSERT INTO models VALUES (?, ?, ?, ?)",
+        (model_id, name, size, datetime.now(timezone.utc).isoformat()),
+    )
+    connection.execute("INSERT INTO room_models VALUES (?, ?)", (model_id, room_id))
+
+
+def sync_wall_builds():
+    with database() as connection:
+        jobs = connection.execute(
+            "SELECT photo_builds.job_id, photo_sets.id, room_id, filename, ab_m, ac_m "
+            "FROM photo_builds JOIN photo_sets ON photo_sets.id = photo_builds.photo_id "
+            "WHERE model_id IS NULL AND error IS NULL ORDER BY photo_builds.rowid"
+        ).fetchall()
+    for job in jobs:
+        try:
+            sync_wall_build(job)
+        except Exception:
+            logger.exception("Could not synchronize wall build %s", job["job_id"])
+
+
+def sync_wall_build(job):
+    job_id = job["job_id"]
+    folder = work_dir(DATA, job_id)
+    request = folder / "request.json"
+    if not request.is_file():
+        folder.mkdir(parents=True, exist_ok=True)
+        write_json(request, {"photo_id": job["id"], "ab_m": job["ab_m"], "ac_m": job["ac_m"]})
+    if read_json(folder / "status.json").get("state") != "ready":
+        return
+
+    incoming = folder / "model.glb"
+    destination = DATA / f"{job_id}.glb"
+    try:
+        source = destination if destination.is_file() else incoming
+        size = source.stat().st_size
+        if size > MAX_MODEL_BYTES:
+            raise ValueError("Построенный GLB превышает лимит размера модели Room3D.")
+        check_glb(source, size)
+    except ValueError as error:
+        with database() as connection:
+            connection.execute("UPDATE photo_builds SET error = ? WHERE job_id = ?", (str(error), job_id))
+        return
+
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        active = connection.execute(
+            "SELECT model_id FROM photo_builds WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if active is None or active["model_id"] is not None:
+            return
+        if not destination.is_file():
+            incoming.replace(destination)
+        name = f"{Path(job['filename']).stem[:230]}-aligned.glb"
+        insert_room_model(connection, job["room_id"], job_id, name, size)
+        connection.execute("UPDATE photo_builds SET model_id = ? WHERE job_id = ?", (job_id, job_id))
+
+
+async def wall_build_loop():
+    while True:
+        try:
+            await anyio.to_thread.run_sync(sync_wall_builds)
+        except Exception:
+            logger.exception("Could not read the wall build queue")
+        await anyio.sleep(3)
 
 
 async def store_request_body(request: Request, path: Path, limit: int, error: str):
@@ -522,11 +597,7 @@ async def upload_model(
         try:
             with database() as connection:
                 require_room(connection, room_id)
-                connection.execute(
-                    "INSERT INTO models VALUES (?, ?, ?, ?)",
-                    (version_id, name, size, datetime.now(timezone.utc).isoformat()),
-                )
-                connection.execute("INSERT INTO room_models VALUES (?, ?)", (version_id, room_id))
+                insert_room_model(connection, room_id, version_id, name, size)
                 result = model_details(current_model(connection, room_id))
         except Exception:
             destination.unlink(missing_ok=True)
@@ -536,11 +607,29 @@ async def upload_model(
         incoming.unlink(missing_ok=True)
 
 
-PHOTO_FIELDS = "id, filename, size, photo_count, ab_m, ac_m, created_at"
+PHOTO_FIELDS = "photo_sets.id, filename, size, photo_count, ab_m, ac_m, created_at, job_id, model_id, error"
+PHOTO_BUILD_JOIN = "FROM photo_sets LEFT JOIN photo_builds ON photo_builds.photo_id = photo_sets.id"
 
 
 def photo_details(room_id: str, row):
-    return {**dict(row), "url": f"/api/rooms/{room_id}/photo-sets/{row['id']}/file"}
+    result = dict(row)
+    photo_url = f"/api/rooms/{room_id}/photo-sets/{result['id']}"
+    job_id, model_id, error = (result.pop(key, None) for key in ("job_id", "model_id", "error"))
+    build = None
+    if job_id:
+        folder = work_dir(DATA, job_id)
+        status = read_json(folder / "status.json")
+        state = status.get("state", "queued")
+        if model_id:
+            state = "completed"
+        elif error:
+            state = "failed"
+        build = dict(
+            state=state, error=error or status.get("error"),
+            log_url=f"{photo_url}/build/log" if (folder / "pipeline.log").is_file() else None,
+            candidate_url=f"{photo_url}/build/candidate" if state == "candidate" else None,
+        )
+    return {**result, "url": f"{photo_url}/file", "build_enabled": WALL_BUILDS, "build": build}
 
 
 @app.get("/api/rooms/{room_id}/photo-sets")
@@ -548,7 +637,7 @@ def get_photo_sets(room_id: str):
     with database() as connection:
         require_room(connection, room_id)
         rows = connection.execute(
-            f"SELECT {PHOTO_FIELDS} FROM photo_sets WHERE room_id = ? ORDER BY rowid DESC", (room_id,)
+            f"SELECT {PHOTO_FIELDS} {PHOTO_BUILD_JOIN} WHERE room_id = ? ORDER BY photo_sets.rowid DESC", (room_id,)
         ).fetchall()
     return [photo_details(room_id, row) for row in rows]
 
@@ -566,7 +655,7 @@ async def upload_photo_set(
     if not name.lower().endswith(".zip"):
         raise HTTPException(422, "Выберите архив с расширением .zip.")
     keys = (room_id, str(request_id))
-    find_previous = f"SELECT {PHOTO_FIELDS} FROM photo_sets WHERE room_id = ? AND request_id = ?"
+    find_previous = f"SELECT {PHOTO_FIELDS} {PHOTO_BUILD_JOIN} WHERE room_id = ? AND request_id = ?"
     with database() as connection:
         require_room(connection, room_id)
         previous = connection.execute(find_previous, keys).fetchone()
@@ -585,6 +674,7 @@ async def upload_photo_set(
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
         created_at = datetime.now(timezone.utc).isoformat()
+        job_id = uuid4().hex if WALL_BUILDS else None
         with database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             require_room(connection, room_id)
@@ -597,13 +687,15 @@ async def upload_photo_set(
                     "INSERT INTO photo_sets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (photo_id, *keys, name, size, photo_count, ab_m, ac_m, created_at),
                 )
+                if job_id:
+                    connection.execute("INSERT INTO photo_builds (photo_id, job_id) VALUES (?, ?)", (photo_id, job_id))
                 connection.commit()
             except Exception:
                 destination.unlink(missing_ok=True)
                 raise
         return photo_details(room_id, dict(
             id=photo_id, filename=name, size=size, photo_count=photo_count,
-            ab_m=ab_m, ac_m=ac_m, created_at=created_at,
+            ab_m=ab_m, ac_m=ac_m, created_at=created_at, job_id=job_id,
         ))
     finally:
         incoming.unlink(missing_ok=True)
@@ -618,6 +710,46 @@ def get_photo_set_file(room_id: str, photo_id: str):
     if row is None or not (path := DATA / f"{row['id']}.zip").is_file():
         raise HTTPException(404, "Архив не найден.")
     return FileResponse(path, filename=row["filename"], media_type="application/zip")
+
+
+@app.post("/api/rooms/{room_id}/photo-sets/{photo_id}/build", status_code=202)
+def request_photo_build(room_id: str, photo_id: str):
+    if not WALL_BUILDS:
+        raise HTTPException(503, "Обработка фотокомплектов отключена.")
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        photo = connection.execute(
+            f"SELECT {PHOTO_FIELDS} {PHOTO_BUILD_JOIN} WHERE room_id = ? AND photo_sets.id = ?",
+            (room_id, photo_id),
+        ).fetchone()
+        if photo is None:
+            raise HTTPException(404, "Фотокомплект не найден.")
+        details = photo_details(room_id, photo)
+        if details["build"] and details["build"]["state"] not in {"failed", "candidate"}:
+            return details
+        job_id = uuid4().hex
+        connection.execute(
+            "INSERT INTO photo_builds (photo_id, job_id) VALUES (?, ?) ON CONFLICT(photo_id) "
+            "DO UPDATE SET job_id = excluded.job_id, model_id = NULL, error = NULL", (photo_id, job_id)
+        )
+    return photo_details(room_id, {**dict(photo), "job_id": job_id, "model_id": None, "error": None})
+
+
+@app.get("/api/rooms/{room_id}/photo-sets/{photo_id}/build/{artifact}")
+def get_wall_build_artifact(room_id: str, photo_id: str, artifact: Literal["log", "candidate"]):
+    with database() as connection:
+        photo = connection.execute(
+            f"SELECT {PHOTO_FIELDS} {PHOTO_BUILD_JOIN} WHERE room_id = ? AND photo_sets.id = ?",
+            (room_id, photo_id),
+        ).fetchone()
+    if photo is not None and photo["job_id"]:
+        folder = work_dir(DATA, photo["job_id"])
+        if artifact == "log" and (path := folder / "pipeline.log").is_file():
+            return FileResponse(path, media_type="text/plain; charset=utf-8", filename="pipeline.log")
+        if artifact == "candidate" and read_json(folder / "status.json").get("state") == "candidate":
+            if (path := folder / "model.glb").is_file():
+                return FileResponse(path, filename="room_aligned_candidate.glb", media_type="model/gltf-binary")
+    raise HTTPException(404, "Файл результата не найден.")
 
 
 @app.get("/api/models/{model_id}/file")

@@ -22,11 +22,12 @@ export function FlowTools({ disabled, hasNodes, activeKind, expanded, zoom, proc
     <button type="button" className="button flow-tool" disabled={disabled || !hasNodes} onClick={onArrange}>
       <LayoutGrid size={16} aria-hidden="true" /> Авторасстановка
     </button>
-    <span className="vsm-toolbar-divider" />
-    <button type="button" className="button flow-tool" title="Уменьшить масштаб" aria-label="Уменьшить масштаб" onClick={onZoomOut}><ZoomOut size={17} /></button>
-    <span className="vsm-zoom-value" aria-label={`Масштаб ${zoom}%`}>{zoom}%</span>
-    <button type="button" className="button flow-tool" title="Увеличить масштаб" aria-label="Увеличить масштаб" onClick={onZoomIn}><ZoomIn size={17} /></button>
-    <button type="button" className="button flow-tool" title="Показать всю схему" aria-label="Показать всю схему" onClick={onFit}><Scan size={17} /></button>
+    <div className="flow-zoom-tools" role="group" aria-label="Масштаб схемы">
+      <button type="button" className="button flow-tool" title="Уменьшить масштаб" aria-label="Уменьшить масштаб" onClick={onZoomOut}><ZoomOut size={17} /></button>
+      <span className="vsm-zoom-value" aria-label={`Масштаб ${zoom}%`}>{zoom}%</span>
+      <button type="button" className="button flow-tool" title="Увеличить масштаб" aria-label="Увеличить масштаб" onClick={onZoomIn}><ZoomIn size={17} /></button>
+      <button type="button" className="button flow-tool" title="Показать всю схему" aria-label="Показать всю схему" onClick={onFit}><Scan size={17} /></button>
+    </div>
     {processMaps && <button type="button" className="button flow-tool" aria-controls={processMaps.id}
       onClick={() => {
         const maps = document.getElementById(processMaps.id)
