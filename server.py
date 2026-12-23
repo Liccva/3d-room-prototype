@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, FiniteFloat, StringConstraints, model_val
 from photo_archive import MAX_ARCHIVE_BYTES, check_photo_archive
 from photo_builds import SCHEMA as PHOTO_BUILDS_SCHEMA, read_json, work_dir, write_json
 from dfd import (
-    ANNOTATION_TYPES, ENTITY_FIELDS, FLOW_FIELDS, OWNERS, SCHEMA, NodeType, PointNodeType, Scope, diagram_nodes,
+    ANNOTATION_TYPES, BOUNDARY_INPUT, BOUNDARY_OUTPUT, ENTITY_FIELDS, FLOW_FIELDS, OWNERS, SCHEMA, NodeType, PointNodeType, Scope, diagram_nodes,
     entities, entity_payload, flow_payload, migrate_diagram_layout, migrate_flows, migrate_vsm_entities,
     point_payload, remove_node_flows, valid_flow_nodes,
 )
@@ -34,6 +34,7 @@ MAX_PREVIEW_BYTES = 1024**2
 DEFAULT_ENTERPRISE = "ugntu"
 DEFAULT_ROOM = "factory"
 WALL_BUILDS = os.environ.get("ROOM3D_WALL_BUILDS") == "1"
+ACTIVE_BUILD_STATES = {"queued", "running", "ready"}
 
 Vector = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]{1,48}$")]
@@ -298,12 +299,19 @@ def model_details(row):
     if row is None:
         return None
     model_id = row["id"]
+    try:
+        fields = read_json(DATA / f"{model_id}.camera.json")
+        view = CameraPose.model_validate(fields) if fields else None
+    except (OSError, ValueError):
+        logger.warning("Ignoring invalid start camera for model %s", model_id)
+        view = None
     return {
         "id": model_id,
         "filename": row["filename"],
         "size": row["size"],
         "created_at": row["created_at"],
         "url": f"/api/models/{model_id}/file",
+        "start_camera": {"position": view.position, "target": view.target} if view and view.position != view.target else None,
         "preview_url": (
             f"/api/models/{model_id}/preview" if (DATA / f"{model_id}.webp").is_file() else None
         ),
@@ -345,7 +353,7 @@ def remove_room_data(connection, room_id: str):
     connection.execute(f"DELETE FROM models WHERE id IN ({room_models})", (room_id,))
     connection.execute("DELETE FROM photo_sets WHERE room_id = ?", (room_id,))
     connection.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
-    return [(model_id, suffix) for model_id in model_ids for suffix in ("glb", "webp")] + [
+    return [(model_id, suffix) for model_id in model_ids for suffix in ("glb", "webp", "camera.json")] + [
         (photo_id, "zip") for photo_id in photos
     ] + [(media_id, "media") for media_id in media_ids]
 
@@ -417,7 +425,7 @@ def sync_wall_build(job):
     if not request.is_file():
         folder.mkdir(parents=True, exist_ok=True)
         write_json(request, {"photo_id": job["id"], "ab_m": job["ab_m"], "ac_m": job["ac_m"]})
-    if read_json(folder / "status.json").get("state") != "ready":
+    if build_status(job_id).get("state") != "ready":
         return
 
     incoming = folder / "model.glb"
@@ -497,11 +505,64 @@ def get_enterprise(enterprise_id: str):
         rooms = connection.execute(
             "SELECT id, name FROM rooms WHERE enterprise_id = ? ORDER BY rowid", (enterprise_id,)
         ).fetchall()
-        details = [
-            {**dict(room), "model": model_details(current_model(connection, room["id"]))}
-            for room in rooms
-        ]
+        building = set()
+        if WALL_BUILDS:
+            jobs = connection.execute(
+                "SELECT photo_sets.room_id, photo_builds.job_id FROM photo_builds "
+                "JOIN photo_sets ON photo_sets.id = photo_builds.photo_id "
+                "JOIN rooms ON rooms.id = photo_sets.room_id "
+                "WHERE rooms.enterprise_id = ? AND photo_builds.model_id IS NULL AND photo_builds.error IS NULL",
+                (enterprise_id,),
+            )
+            building = {job["room_id"] for job in jobs if build_status(job["job_id"]).get("state", "queued") in ACTIVE_BUILD_STATES}
+        details = []
+        for room in rooms:
+            model = model_details(current_model(connection, room["id"]))
+            status = "building" if room["id"] in building else "ready" if model else "missing"
+            details.append({**dict(room), "model": model, "model_status": status})
     return {**dict(enterprise), "rooms": details}
+
+
+def enterprise_flows(connection, enterprise_id: str, nodes):
+    ids = {node["id"] for node in nodes}
+    return [flow_payload(row) for row in connection.execute(
+        f"SELECT {FLOW_FIELDS} FROM dfd_flows WHERE enterprise_id = ? ORDER BY rowid", (enterprise_id,)
+    ) if valid_flow_nodes(ids, row["source_id"], row["target_id"])]
+
+
+@app.get("/api/enterprises/{enterprise_id}/process-map")
+def get_enterprise_process_map(enterprise_id: str):
+    with database() as connection:
+        require_enterprise(connection, enterprise_id)
+        nodes = diagram_nodes(connection, "enterprises", enterprise_id)
+        flows = enterprise_flows(connection, enterprise_id, nodes)
+        room_by_node = {node["id"]: node["room_id"] for node in nodes if node.get("room_id")}
+        local = [{**flow_payload(row), "room_id": room_by_node[row["source_id"]]}
+                 for row in connection.execute(
+                     f"SELECT {FLOW_FIELDS} FROM dfd_flows WHERE model_id IN ("
+                     "SELECT (SELECT room_models.model_id FROM room_models JOIN models ON models.id = room_models.model_id "
+                     "WHERE room_models.room_id = rooms.id ORDER BY models.rowid DESC LIMIT 1) "
+                     "FROM rooms WHERE rooms.enterprise_id = ?) ORDER BY rowid", (enterprise_id,)
+                 ) if row["source_id"] in room_by_node and row["target_id"] in room_by_node]
+    return {"nodes": nodes, "flows": flows, "local_flows": local}
+
+
+@app.get("/api/rooms/{room_id}/boundary-flows")
+def get_room_boundary_flows(room_id: str):
+    with database() as connection:
+        room = require_room(connection, room_id)
+        nodes = diagram_nodes(connection, "enterprises", room["enterprise_id"])
+        inside = {room_id, *(node["id"] for node in nodes if node.get("room_id") == room_id)}
+        flows = enterprise_flows(connection, room["enterprise_id"], nodes)
+    result = []
+    for flow in flows:
+        source, target = flow["source_id"], flow["target_id"]
+        if source not in inside and target not in inside:
+            continue
+        result.append({**flow,
+                       "source_id": f"dfd-unassigned-{flow['id']}-source" if source == room_id else source if source in inside else BOUNDARY_INPUT,
+                       "target_id": f"dfd-unassigned-{flow['id']}-target" if target == room_id else target if target in inside else BOUNDARY_OUTPUT})
+    return result
 
 
 @app.post("/api/enterprises", status_code=201)
@@ -611,6 +672,10 @@ PHOTO_FIELDS = "photo_sets.id, filename, size, photo_count, ab_m, ac_m, created_
 PHOTO_BUILD_JOIN = "FROM photo_sets LEFT JOIN photo_builds ON photo_builds.photo_id = photo_sets.id"
 
 
+def build_status(job_id: str):
+    return read_json(work_dir(DATA, job_id) / "status.json")
+
+
 def photo_details(room_id: str, row):
     result = dict(row)
     photo_url = f"/api/rooms/{room_id}/photo-sets/{result['id']}"
@@ -618,7 +683,7 @@ def photo_details(room_id: str, row):
     build = None
     if job_id:
         folder = work_dir(DATA, job_id)
-        status = read_json(folder / "status.json")
+        status = build_status(job_id)
         state = status.get("state", "queued")
         if model_id:
             state = "completed"
@@ -1072,7 +1137,7 @@ def require_route_flow(connection, scope: Scope, scope_id: str, flow_id: str):
             "WHERE room_models.model_id = ?", (scope_id,)
         ).fetchone()
         if room is not None and room["enterprise_id"] == flow["enterprise_id"]:
-            ids = {room["id"], *(row[0] for row in connection.execute("SELECT id FROM points WHERE model_id = ?", (scope_id,)))}
+            ids = {room["id"], *(node["id"] for node in diagram_nodes(connection, "models", scope_id))}
             if flow["source_id"] in ids or flow["target_id"] in ids:
                 return
     raise HTTPException(404, "Связь этой схемы не найдена.")
@@ -1183,12 +1248,11 @@ def get_flows(scope: Scope, scope_id: str):
     owner = OWNERS[scope]
     with database() as connection:
         require_diagram(connection, scope, scope_id)
+        if scope == "enterprises":
+            return enterprise_flows(connection, scope_id, diagram_nodes(connection, scope, scope_id))
         rows = connection.execute(
             f"SELECT {FLOW_FIELDS} FROM dfd_flows WHERE {owner} = ? ORDER BY rowid", (scope_id,)
         ).fetchall()
-        if scope == "enterprises":
-            ids = {node["id"] for node in diagram_nodes(connection, scope, scope_id)}
-            rows = [row for row in rows if valid_flow_nodes(ids, row["source_id"], row["target_id"])]
     return [flow_payload(row) for row in rows]
 
 

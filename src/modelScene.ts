@@ -89,16 +89,17 @@ function startPose(asset: THREE.Object3D, bounds: THREE.Box3, scale: number): Ca
   return { position, target }
 }
 
-export function frameModel(asset: THREE.Object3D, camera: THREE.PerspectiveCamera) {
+export function frameModel(asset: THREE.Object3D, camera: THREE.PerspectiveCamera, savedPose?: CameraPose | null) {
   const bounds = new THREE.Box3().setFromObject(asset)
   if (bounds.isEmpty()) throw new Error('Empty model bounds')
   const scale = Math.max(bounds.getSize(new THREE.Vector3()).length(), 0.001)
-  const pose = startPose(asset, bounds, scale)
+  const pose = savedPose && bounds.containsPoint(new THREE.Vector3(...savedPose.position))
+    ? savedPose : startPose(asset, bounds, scale)
   camera.near = Math.min(0.06, scale / 4000)
   camera.far = Math.max(scale * 25, 30)
   camera.updateProjectionMatrix()
   camera.position.fromArray(pose.position)
   camera.lookAt(...pose.target)
   camera.updateMatrixWorld()
-  return { pose, scale }
+  return { pose, scale, bounds }
 }

@@ -133,6 +133,7 @@ export interface FlowMetric {
 
 export interface Flow extends FlowInput {
   id: string
+  room_id?: string
 }
 
 export const flowNotation = {
@@ -164,6 +165,7 @@ export interface Model {
   size: number
   created_at: string
   url: string
+  start_camera?: CameraPose | null
   preview_url: string | null
 }
 
@@ -190,6 +192,7 @@ export interface RoomSummary {
   id: string
   name: string
   model: Model | null
+  model_status?: 'ready' | 'building' | 'missing'
 }
 
 export interface Room extends RoomSummary {

@@ -23,6 +23,7 @@ interface ViewerProps {
   ref: Ref<ViewerControls>
   url: string
   modelId: string
+  startCamera?: CameraPose | null
   choosingPoint: boolean
   points: Point[]
   flows: Flow[]
@@ -56,13 +57,14 @@ export function Viewer(props: ViewerProps) {
     ? props.processRoutes.find((route) => route.id === hoveredFlow.routeId)
     : hoveredFlow ? undefined : props.selectedRoute
   const sceneRoutes = useMemo(() => {
-    const scenePoints = new Set(props.points.map((point) => point.id))
-    return props.processRoutes.flatMap((route) => {
-      const flow = representativeFlow(route, props.processRoutes,
-        (link) => scenePoints.has(link.source_id) && scenePoints.has(link.target_id))
-      return flow ? [{ route, flow }] : []
+    const sceneFlowIds = new Set(props.flows.map((flow) => flow.id))
+    return props.processRoutes.flatMap((route, index) => {
+      const flow = representativeFlow(route, props.processRoutes, (link) => sceneFlowIds.has(link.id))
+      const label = route.points.some((point) => point.origin === 'boundary') ? `Маршрут ${index + 1}` : route.label
+      return flow ? [{ route, flow, label }] : []
     })
-  }, [props.points, props.processRoutes])
+  }, [props.flows, props.processRoutes])
+  const routeLabel = sceneRoutes.find(({ route }) => route.id === labeledRoute?.id)?.label
 
   useEffect(() => { current.current = props }, [props])
   useImperativeHandle(props.ref, () => ({
@@ -101,6 +103,7 @@ export function Viewer(props: ViewerProps) {
     const ndc = new THREE.Vector2()
     let asset: THREE.Object3D | null = null
     let initial: CameraPose | null = null
+    let bounds: THREE.Box3 | null = null
     let speed = 2.5
     let sceneScale = 1
     let drawnFlows: ReturnType<typeof makeSceneFlows> = []
@@ -119,6 +122,7 @@ export function Viewer(props: ViewerProps) {
     let pointer: { id: number; x: number; y: number; lastX: number; lastY: number; moved: boolean } | null = null
 
     function goTo(pose: CameraPose) {
+      if (initial && bounds && !bounds.containsPoint(new THREE.Vector3(...pose.position))) pose = initial
       camera.position.fromArray(pose.position)
       camera.lookAt(...pose.target)
       camera.updateMatrixWorld()
@@ -141,7 +145,9 @@ export function Viewer(props: ViewerProps) {
         }
         asset = loaded
         scene.add(asset)
-        const { pose, scale } = frameModel(asset, camera)
+        const framing = frameModel(asset, camera, current.current.startCamera)
+        const { pose, scale } = framing
+        bounds = framing.bounds
         sceneScale = scale
         speed = Math.max(scale * 0.12, 0.005)
         initial = pose
@@ -427,13 +433,13 @@ export function Viewer(props: ViewerProps) {
         if (element) markerElements.current.set(key, element)
         else markerElements.current.delete(key)
       }} className="scene-flow-label">
-        <span>{labeledRoute?.label ?? `${flowNotation[labeledFlow.kind].label} поток`}</span>
+        <span>{routeLabel ?? `${flowNotation[labeledFlow.kind].label} поток`}</span>
         <strong>{labeledFlow.label}</strong>
       </div>}
       {sceneRoutes.length > 1 && !props.choosingPoint && <div className="scene-process-legend" aria-label="Маршруты на 3D-модели">
-        {sceneRoutes.map(({ route, flow }) => <button type="button" key={route.id} aria-pressed={props.selectedRoute?.id === route.id}
+        {sceneRoutes.map(({ route, flow, label }) => <button type="button" key={route.id} aria-pressed={props.selectedRoute?.id === route.id}
           onClick={() => { setHoveredFlow(null); props.onFlowClick(flow, route.id) }}>
-          <span className="process-color" style={{ backgroundColor: route.color }} aria-hidden="true" />{route.label}
+          <span className="process-color" style={{ backgroundColor: route.color }} aria-hidden="true" />{label}
         </button>)}
       </div>}
     </div>

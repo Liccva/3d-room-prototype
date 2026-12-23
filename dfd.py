@@ -181,6 +181,9 @@ def diagram_nodes(connection, scope: Scope, scope_id: str):
         result.append({"id": room["id"], "title": room["name"], "node_type": "room", "origin": "room"})
         if room["model_id"]:
             result.extend(point_nodes(connection, room["model_id"], room["id"], room["name"]))
+            result.extend({**node, "room_id": room["id"], "room_name": room["name"]}
+                          for node in entities(connection, "models", room["model_id"])
+                          if node["node_type"] not in ANNOTATION_TYPES)
     return [*result, *entities(connection, scope, scope_id)]
 
 

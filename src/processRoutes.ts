@@ -97,8 +97,8 @@ export function buildProcessRoutes(nodes: FlowNode[], flows: Flow[]): ProcessRou
     const endpoint = byId.get(id)!
     const forkTarget = forks.length ? byId.get(forks[forks.length - 1].target_id) : undefined
     const index = routes.length
-    const label = forkTarget && forkTarget.id !== id ? `${forkTarget.title} → ${endpoint.title}`
-      : forkTarget?.title ?? `${byId.get(pathIds[0])!.title} → ${endpoint.title}`
+    const label = forkTarget?.id === id ? endpoint.title
+      : `От «${forkTarget?.title ?? byId.get(pathIds[0])!.title}» до «${endpoint.title}»`
     const routeFlows = [...orderedMaterial, ...relevantInfo.values()]
     routes.push({
       id: orderedMaterial.map((flow) => flow.id).join('/'),

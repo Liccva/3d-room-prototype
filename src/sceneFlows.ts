@@ -26,7 +26,7 @@ export function sceneFlowKey(flowId: string, routeId?: string) {
 }
 
 export function makeSceneFlows(flows: Flow[], points: Point[], sceneScale: number, routes: ProcessRoute[]): SceneFlow[] {
-  const pointsById = new Map(points.map((point) => [point.id, point]))
+  const positions = new Map(points.map((point) => [point.id, point.position]))
   const groups = new Map<string, { flow: Flow; route?: ProcessRoute }[]>()
   const routeMembership = new Map<string, ProcessRoute[]>()
   for (const route of routes) {
@@ -37,7 +37,7 @@ export function makeSceneFlows(flows: Flow[], points: Point[], sceneScale: numbe
     }
   }
   for (const flow of flows) {
-    if (!pointsById.has(flow.source_id) || !pointsById.has(flow.target_id)) continue
+    if (!positions.has(flow.source_id) || !positions.has(flow.target_id)) continue
     const key = [flow.source_id, flow.target_id].sort().join(':')
     const group = groups.get(key) ?? []
     const membership = routeMembership.get(flow.id)
@@ -49,11 +49,11 @@ export function makeSceneFlows(flows: Flow[], points: Point[], sceneScale: numbe
   const objects: SceneFlow[] = []
   for (const group of groups.values()) {
     for (const [index, { flow, route }] of group.entries()) {
-      const source = pointsById.get(flow.source_id)
-      const target = pointsById.get(flow.target_id)
+      const source = positions.get(flow.source_id)
+      const target = positions.get(flow.target_id)
       if (!source || !target) continue
-      const start = new THREE.Vector3().fromArray(source.position)
-      const end = new THREE.Vector3().fromArray(target.position)
+      const start = new THREE.Vector3().fromArray(source)
+      const end = new THREE.Vector3().fromArray(target)
       const spacing = sceneScale * 0.028
       start.y += spacing * 0.23
       end.y += spacing * 0.23

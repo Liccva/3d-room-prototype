@@ -1,34 +1,48 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
-  ArrowLeft, ArrowUpRight, Box, Building2, ChevronRight, CircleAlert, LoaderCircle, Plus,
+  ArrowUpRight, Building2, ChevronRight, CircleAlert, CircleCheck, LoaderCircle, Plus, Upload,
 } from 'lucide-react'
 import { request } from './api'
-import { DeleteConfirmation } from './DeleteConfirmation'
 import { FlowPanel } from './FlowPanel'
 import { RecordTitle } from './RecordTitle'
 import { RoomPreview } from './RoomPreview'
-import { flowBoundaries, unassignedFlowEnd } from './types'
 import type { Enterprise, EnterpriseSummary, Flow, FlowNode, RoomSummary } from './types'
 
 const EMPTY_FLOWS: Flow[] = []
+const MODEL_STATUS = {
+  ready: { icon: CircleCheck, label: 'Модель готова' },
+  building: { icon: LoaderCircle, label: 'Модель строится' },
+  missing: { icon: Upload, label: 'Загрузите модель' },
+} as const
+const hasModelBuilds = (enterprise: Enterprise) => enterprise.rooms.some((room) => room.model_status === 'building')
 
-export function useResource<T>(url: string | null, message: string) {
+export function useResource<T>(url: string | null, message: string, refreshWhile?: (result: T) => boolean) {
   const [data, setData] = useState<T | null>(null)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     if (!url) return
+    const endpoint = url
     const abort = new AbortController()
-    request<T>(url, { signal: abort.signal })
-      .then((result) => { if (!abort.signal.aborted) setData(result) })
-      .catch(() => { if (!abort.signal.aborted) setError(message) })
-    return () => abort.abort()
-  }, [url, message, attempt])
-  return {
-    data, setData, error,
-    retry: () => { setError(''); setAttempt((value) => value + 1) },
-  }
+    let timer: number | undefined
+    async function load(polling = false) {
+      try {
+        const result = await request<T>(endpoint, { signal: abort.signal })
+        if (abort.signal.aborted) return
+        setData(result)
+        if (!refreshWhile?.(result)) return
+      } catch {
+        if (abort.signal.aborted) return
+        if (!polling) { setError(message); return }
+      }
+      timer = window.setTimeout(() => void load(true), 5000)
+    }
+    void load()
+    return () => { abort.abort(); window.clearTimeout(timer) }
+  }, [url, message, attempt, refreshWhile])
+  const retry = useCallback(() => { setError(''); setAttempt((value) => value + 1) }, [])
+  return { data, setData, error, retry }
 }
 
 export function ResourceStatus({ error, retry, loading }: { error: string; retry: () => void; loading: string }) {
@@ -123,123 +137,37 @@ export function EnterprisesPage() {
   </main>
 }
 
-function RoomFlowContents({
-  room, enterpriseEndpoint, enterpriseFlows, onEditEnterpriseFlow, onDeleteEnterpriseFlow, onAttachEnterpriseFlow, onDeletePoint,
-}: {
-  room: RoomSummary
-  enterpriseEndpoint: string
-  enterpriseFlows: Flow[]
-  onEditEnterpriseFlow: (flow: Flow) => void
-  onDeleteEnterpriseFlow: (id: string) => void
-  onAttachEnterpriseFlow: (id: string, pointId: string) => Promise<void>
-  onDeletePoint: (id: string) => void
-}) {
-  const base = room.model ? `/api/models/${room.model.id}` : null
-  const diagram = useResource<FlowNode[]>(base && `${base}/diagram-nodes`, 'Не удалось загрузить узлы помещения.')
-  const connections = useResource<Flow[]>(base && `${base}/flows`, 'Не удалось загрузить связи помещения.')
-  const [selectedPointId, setSelectedPointId] = useState<string | null>(null)
-  const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null)
-  const [pointToDelete, setPointToDelete] = useState<FlowNode | null>(null)
-  const [deleting, setDeleting] = useState(false)
-  const [deleteError, setDeleteError] = useState('')
-  const flows = connections.data ?? EMPTY_FLOWS
-  const points = useMemo(() => diagram.data?.filter((node) => node.origin === 'point') ?? [], [diagram.data])
-
-  async function removePoint() {
-    if (!pointToDelete || deleting || !base) return
-    const { id } = pointToDelete
-    setDeleting(true)
-    setDeleteError('')
-    try {
-      await request<void>(`${base}/points/${id}`, { method: 'DELETE' })
-      diagram.setData((items) => items?.filter((item) => item.id !== id) ?? [])
-      connections.setData((items) => items?.filter((flow) => flow.source_id !== id && flow.target_id !== id) ?? [])
-      setSelectedPointId(null)
-      setPointToDelete(null)
-      onDeletePoint(id)
-    } catch (issue) {
-      setDeleteError(issue instanceof Error ? issue.message : 'Не удалось удалить точку.')
-    } finally {
-      setDeleting(false)
-    }
-  }
-
-  if (!base && !enterpriseFlows.length) {
-    return <p className="room-flow-notice">У помещения пока нет связанных потоков или 3D-модели.</p>
-  }
-
-  return <><FlowPanel endpoint={base ? `${base}/flows` : undefined} points={points} flows={flows}
-    loaded={!base || (diagram.data !== null && connections.data !== null)} loadError={diagram.error || connections.error}
-    embedded={{ diagramLabel: `Внутренняя схема помещения «${room.name}»`,
-      contextFlows: enterpriseFlows, contextEndpoint: enterpriseEndpoint,
-      onEditContextFlow: onEditEnterpriseFlow, onDeleteContextFlow: onDeleteEnterpriseFlow,
-      onAttachContextFlow: onAttachEnterpriseFlow }}
-    disabled={!!pointToDelete}
-    selectedPointId={selectedPointId} selectedFlow={flows.find((flow) => flow.id === selectedFlowId)
-      ?? enterpriseFlows.find((flow) => flow.id === selectedFlowId)}
-    onRetry={() => {
-      if (diagram.error) diagram.retry()
-      if (connections.error) connections.retry()
-    }}
-    onPointClick={(point) => { setSelectedPointId(point.id); setSelectedFlowId(null) }}
-    onRequestDeletePoint={(point) => { setDeleteError(''); setPointToDelete(point) }}
-    onFlowClick={(flow) => { setSelectedFlowId(flow.id); setSelectedPointId(null) }}
-    onClear={() => { setSelectedPointId(null); setSelectedFlowId(null) }}
-    onSave={(flow) => {
-      connections.setData((current) => current?.some((item) => item.id === flow.id)
-        ? current.map((item) => item.id === flow.id ? flow : item) : [...(current ?? []), flow])
-      setSelectedFlowId(flow.id)
-    }}
-    onDelete={(id) => {
-      connections.setData((current) => current?.filter((item) => item.id !== id) ?? [])
-      setSelectedFlowId(null)
-    }} />
-    {pointToDelete && <DeleteConfirmation message={`Удалить точку «${pointToDelete.title}» и её связи?`}
-      busy={deleting} error={deleteError}
-      onConfirm={() => void removePoint()} onCancel={() => { setPointToDelete(null); setDeleteError('') }} />}
-  </>
+interface EnterpriseProcessMap {
+  nodes: FlowNode[]
+  flows: Flow[]
+  local_flows: Flow[]
 }
 
-export function EnterprisePage({ enterpriseId }: { enterpriseId: string }) {
+export function EnterprisePage({ enterpriseId, focusFlow }: { enterpriseId: string; focusFlow?: string }) {
   const base = `/api/enterprises/${enterpriseId}`
-  const enterprise = useResource<Enterprise>(base, 'Не удалось открыть карточку предприятия.')
-  const connections = useResource<Flow[]>(`${base}/flows`, 'Не удалось загрузить связи помещений.')
-  const diagram = useResource<FlowNode[]>(`${base}/diagram-nodes`, 'Не удалось загрузить узлы схемы.')
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [roomId, setRoomId] = useState<string | null>(null)
-  const viewportId = useId()
-  const levelNavigation = useRef<HTMLElement>(null)
+  const enterprise = useResource<Enterprise>(base, 'Не удалось открыть карточку предприятия.', hasModelBuilds)
+  const process = useResource<EnterpriseProcessMap>(`${base}/process-map`, 'Не удалось загрузить карту предприятия.')
+  const [selectedId, setSelectedId] = useState<string | null>(focusFlow ?? null)
   const data = enterprise.data
-  const flows = connections.data ?? EMPTY_FLOWS
-  const nodes = useMemo(() => diagram.data?.filter((node) => node.origin !== 'entity') ?? [], [diagram.data])
-  const activeRoom = data?.rooms.find((room) => room.id === roomId)
-  const roomContextFlows = useMemo(() => {
-    if (!activeRoom) return EMPTY_FLOWS
-    const pointIds = nodes.filter((node) => node.room_id === activeRoom.id).map((node) => node.id)
-    const ids = new Set([activeRoom.id, ...pointIds])
-    return flows.flatMap((flow) => {
-      const sourceInside = ids.has(flow.source_id)
-      const targetInside = ids.has(flow.target_id)
-      if (!sourceInside && !targetInside) return []
-      return [{
-        ...flow,
-        source_id: flow.source_id === activeRoom.id ? `${unassignedFlowEnd}${flow.id}-source`
-          : sourceInside ? flow.source_id : flowBoundaries.input.id,
-        target_id: flow.target_id === activeRoom.id ? `${unassignedFlowEnd}${flow.id}-target`
-          : targetInside ? flow.target_id : flowBoundaries.output.id,
-      }]
-    })
-  }, [activeRoom, nodes, flows])
-
-  function showLevel(nextRoomId: string | null) {
-    levelNavigation.current?.focus()
-    setRoomId(nextRoomId)
-  }
-
-  function removeFlow(id: string) {
-    connections.setData((current) => current?.filter((flow) => flow.id !== id) ?? [])
-    setSelectedId((current) => current === id ? null : current)
-  }
+  const versions = data?.rooms.map((room) => `${room.id}:${room.model?.id ?? ''}`).join(',')
+  const previousVersions = useRef<string | undefined>(undefined)
+  const retryProcess = process.retry
+  useEffect(() => {
+    if (versions === undefined) return
+    if (previousVersions.current !== undefined && previousVersions.current !== versions) retryProcess()
+    previousVersions.current = versions
+  }, [versions, retryProcess])
+  const flows = process.data?.flows ?? EMPTY_FLOWS
+  const localFlows = process.data?.local_flows ?? EMPTY_FLOWS
+  const nodes = useMemo(() => {
+    const linked = new Set(flows.flatMap((flow) => [flow.source_id, flow.target_id]))
+    return process.data?.nodes.filter((node) => node.origin === 'room' ? linked.has(node.id)
+      : node.origin !== 'entity' || node.room_id) ?? []
+  }, [flows, process.data?.nodes])
+  const processLoaded = process.data !== null
+  useEffect(() => {
+    if (focusFlow && processLoaded) document.querySelector('.flow-card')?.scrollIntoView({ block: 'start' })
+  }, [focusFlow, processLoaded])
 
   if (!data) return <main className="page"><ResourceStatus error={enterprise.error}
     retry={enterprise.retry} loading="Открываем карточку предприятия…" /></main>
@@ -260,71 +188,46 @@ export function EnterprisePage({ enterpriseId }: { enterpriseId: string }) {
       </div>
       {data.rooms.length === 0 ? <p className="catalog-status">В карточке пока нет помещений.</p>
         : <div className="catalog-grid">
-          {data.rooms.map((room) => <a className="catalog-card room-card" key={room.id} href={`#/rooms/${room.id}`}>
-            <RoomPreview key={room.model?.id} model={room.model} />
-            <div className="catalog-room-label">
-              <div className="catalog-card-text">
-                <h3>{room.name}</h3>
-                <p>{room.model ? <><Box size={14} /> 3D-модель</> : 'Модель не загружена'}</p>
+          {data.rooms.map((room) => {
+            const status = room.model_status ?? (room.model ? 'ready' : 'missing')
+            const { icon: Icon, label } = MODEL_STATUS[status]
+            return <a className="catalog-card room-card" key={room.id} href={`#/rooms/${room.id}`}>
+              <RoomPreview key={room.model?.id} model={room.model} />
+              <div className="catalog-room-label">
+                <div className="catalog-card-text">
+                  <h3>{room.name}</h3>
+                  <p className={`model-status-${status}`}>
+                    <Icon size={14} className={status === 'building' ? 'spinner' : undefined} aria-hidden="true" /> {label}
+                  </p>
+                </div>
+                <ArrowUpRight size={18} className="catalog-arrow" />
               </div>
-              <ArrowUpRight size={18} className="catalog-arrow" />
-            </div>
-          </a>)}
+            </a>
+          })}
         </div>}
     </section>
-    <FlowPanel endpoint={`${base}/flows`} points={nodes} flows={flows}
-      enterpriseView={{
-        viewportId,
-        navigation: <nav ref={levelNavigation} tabIndex={-1} aria-label="Уровни схемы" className="flow-levels">
-          {activeRoom ? <>
-            <button type="button" className="button button-quiet"
-              aria-label={`На уровень предприятия «${data.name}»`} aria-controls={viewportId}
-              onClick={() => showLevel(null)}>
-              <ArrowLeft size={16} aria-hidden="true" /> {data.name}
-            </button>
-            <ChevronRight size={14} aria-hidden="true" />
-          </> : <Building2 size={16} aria-hidden="true" />}
-          <span aria-current="location">{activeRoom?.name ?? data.name}</span>
-        </nav>,
-        roomContent: activeRoom && <RoomFlowContents key={activeRoom.model?.id ?? activeRoom.id} room={activeRoom}
-            enterpriseEndpoint={`${base}/flows`} enterpriseFlows={roomContextFlows}
-            onEditEnterpriseFlow={(flow) => {
-              setSelectedId(flow.id)
-              showLevel(null)
-            }}
-            onDeleteEnterpriseFlow={removeFlow}
-            onAttachEnterpriseFlow={async (id, pointId) => {
-              const original = flows.find((flow) => flow.id === id && flow.target_id === activeRoom.id)
-              if (!original) throw new Error('Входящая связь уже изменилась.')
-              const { source_id, kind, label } = original
-              const saved = await request<Flow>(`${base}/flows/${id}`, {
-                method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ source_id, target_id: pointId, kind, label }),
-              })
-              connections.setData((items) => items?.map((flow) => flow.id === saved.id ? saved : flow) ?? [])
-            }}
-            onDeletePoint={(id) => {
-              diagram.setData((current) => current?.filter((node) => node.id !== id) ?? [])
-              connections.setData((current) => current?.filter((flow) => flow.source_id !== id && flow.target_id !== id) ?? [])
-            }} />,
+    <FlowPanel endpoint={`${base}/flows`} points={nodes} flows={flows} enterprise
+      context={{ flows: localFlows, onEdit: (flow) => {
+        if (flow.room_id) window.location.hash = `/rooms/${flow.room_id}/flows/${flow.id}`
+      } }}
+      loaded={processLoaded} loadError={process.error} disabled={false}
+      selectedPointId={null} selectedFlow={flows.find((flow) => flow.id === selectedId)
+        ?? localFlows.find((flow) => flow.id === selectedId)}
+      onRetry={retryProcess} onClear={() => setSelectedId(null)}
+      onPointClick={(node) => {
+        if (node.room_id) window.location.hash = node.origin === 'point'
+          ? `/rooms/${node.room_id}/points/${node.id}` : `/rooms/${node.room_id}`
+        else if (node.origin === 'room') window.location.hash = `/rooms/${node.id}`
       }}
-      loaded={connections.data !== null && diagram.data !== null}
-      loadError={connections.error || diagram.error} disabled={false}
-      selectedPointId={null} selectedFlow={flows.find((flow) => flow.id === selectedId)}
-      onRetry={() => {
-        if (connections.error) connections.retry()
-        if (diagram.error) diagram.retry()
-      }} onClear={() => setSelectedId(null)}
-      onPointClick={(node) => { if (node.origin === 'room') showLevel(node.id) }}
       onFlowClick={(flow) => setSelectedId(flow.id)}
       onSave={(flow) => {
-        connections.setData((current) => {
-          const items = current ?? []
-          return items.some((item) => item.id === flow.id)
-            ? items.map((item) => item.id === flow.id ? flow : item) : [...items, flow]
-        })
+        process.setData((current) => current && { ...current, flows: current.flows.some((item) => item.id === flow.id)
+          ? current.flows.map((item) => item.id === flow.id ? flow : item) : [...current.flows, flow] })
         setSelectedId(flow.id)
       }}
-      onDelete={removeFlow} />
+      onDelete={(id) => {
+        process.setData((current) => current && { ...current, flows: current.flows.filter((flow) => flow.id !== id) })
+        setSelectedId((current) => current === id ? null : current)
+      }} />
   </main>
 }

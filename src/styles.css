@@ -159,6 +159,8 @@ h1 {
 .catalog-card-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .catalog-card-text h2, .catalog-card-text h3 { font-size: 17px; line-height: 1.26; }
 .catalog-card-text p { display: flex; gap: 5px; align-items: center; margin-top: 5px; color: var(--muted); font-size: 13px; }
+.catalog-card-text .model-status-ready { color: #28634d; }
+.catalog-card-text .model-status-building { color: var(--accent-dark); }
 .catalog-arrow { margin-left: auto; color: var(--accent); }
 .catalog-preview { display: block; width: 100%; height: 145px; object-fit: cover; background: #e7edee; }
 .catalog-preview-empty { display: grid; place-items: center; color: #647d85; }
@@ -694,17 +696,18 @@ h1 {
 .flow-card { --dfd-height: clamp(360px, 65svh, 760px); margin-top: 18px; overflow: hidden; }
 .vsm-editor { background: #fff; }
 .vsm-editor-expanded { position: fixed; inset: 0; z-index: 45; margin: 0; width: 100%; height: 100dvh; overflow: auto; display: flex; flex-direction: column; border: 0; background: #fff; }
-.vsm-editor-expanded > div:last-child, .vsm-editor-expanded .flow-subpanel > div:last-child { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.vsm-editor-expanded .flow-subpanel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.vsm-editor-expanded > div:last-child { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .vsm-editor-expanded .vsm-editor:not(.vsm-editor-expanded) .vsm-expand-tool { display: none; }
 .vsm-editor-expanded .vsm-editor-workspace { flex: 1; min-height: 240px; }
 .vsm-editor-expanded .flow-diagram-area, .vsm-editor-expanded .vsm-workarea, .vsm-editor-expanded .vsm-canvas, .vsm-editor-expanded .dfd-diagram { height: 100%; min-height: 0; }
 .vsm-editor-expanded .vsm-palette, .vsm-editor-expanded .vsm-inspector { max-height: none; overflow-y: auto; }
-.vsm-editor-expanded .flow-header, .vsm-editor-expanded .flow-tools, .vsm-editor-expanded .flow-levels { flex-shrink: 0; }
-.vsm-editor-expanded.vsm-editor-processes .vsm-editor-workspace { flex: 0 0 max(430px, 72dvh); }
-.vsm-process-maps { display: grid; gap: 12px; padding: 13px; border-top: 1px solid var(--border); background: #f7fafc; }
-.vsm-process-maps > h3 { font-size: 15px; }
-.vsm-process-maps > p { margin: 0; font-size: 12px; color: var(--muted); }
+.vsm-editor-expanded .flow-header, .vsm-editor-expanded .flow-tools { flex-shrink: 0; }
+.vsm-editor-expanded .vsm-workspace-routes .flow-diagram-area { overflow-y: auto; }
+.vsm-process-maps {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  align-content: start; gap: 10px; padding: 10px; background: #f7fafc;
+}
+.vsm-process-maps > p { grid-column: 1 / -1; margin: 0; font-size: 12px; color: var(--muted); }
 .vsm-process-map { min-width: 0; border: 1px solid var(--border); background: #fff; }
 .vsm-process-map-active { border-color: var(--accent); }
 .vsm-process-map-header {
@@ -713,7 +716,8 @@ h1 {
 }
 .vsm-process-map-header h4 { min-width: 0; margin: 0; font-size: 13px; }
 .vsm-process-map-header .button { min-height: 30px; font-size: 12px; }
-.vsm-process-maps .vsm-process-map .dfd-diagram { height: clamp(260px, 47svh, 520px); }
+.vsm-route-zoom { margin-left: auto; }
+.vsm-process-maps .vsm-process-map .dfd-diagram { height: clamp(280px, 44svh, 475px); }
 .flow-header {
   display: flex;
   flex-wrap: wrap;
@@ -857,6 +861,11 @@ h1 {
   box-shadow: none;
 }
 .dfd-diagram .react-flow__node.dfd-node-unassigned { pointer-events: none; }
+.vsm-door-label {
+  display: flex; align-items: center; justify-content: center; gap: 6px; height: 100%;
+  border: 1px solid #9ab8cd; color: var(--accent-dark); background: var(--accent-soft);
+  font-size: 13px; font-weight: 650; white-space: nowrap;
+}
 .dfd-room-link {
   position: absolute;
   inset: 0;
@@ -1037,8 +1046,7 @@ h1 {
   .flow-workspace-detail { grid-template-columns: minmax(0, 1fr); }
   .flow-detail { border-left: 0; }
   .vsm-inspector { border-left: 0; border-top: 1px solid var(--border); max-height: none; overflow: visible; }
-  .vsm-editor-expanded .vsm-editor-workspace,
-  .vsm-editor-expanded.vsm-editor-processes .vsm-editor-workspace { flex: 0 0 auto; }
+  .vsm-editor-expanded .vsm-editor-workspace { flex: 0 0 auto; }
   .vsm-editor-expanded :is(.flow-diagram-area, .vsm-workarea, .vsm-canvas) { height: auto; }
   .vsm-editor-expanded .dfd-diagram { height: var(--dfd-height); }
   .vsm-editor-expanded .vsm-inspector { overflow: visible; }

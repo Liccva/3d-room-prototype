@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
-import type { ComponentProps, KeyboardEvent, MouseEvent, ReactNode, Ref } from 'react'
+import type { ComponentProps, KeyboardEvent, ReactNode, Ref } from 'react'
 import dagre from '@dagrejs/dagre'
-import { ArrowUpRight } from 'lucide-react'
+import { DoorOpen } from 'lucide-react'
 import {
   Background, BackgroundVariant, Handle, NodeResizer, Position, ReactFlow, ViewportPortal, getViewportForBounds,
 } from '@xyflow/react'
@@ -17,7 +17,8 @@ import { automaticTimeline } from './automaticTimeline'
 import { arrowPoints, pathFromPoints, routeMiddle, simplifyRoute } from './vsmRouting'
 
 const BLOCK_SIZE = { width: 186, height: 108 }
-const BOUNDARY_SIZE = { width: 2, height: 2 }
+const BOUNDARY_SIZE = { width: 98, height: 36 }
+const UNASSIGNED_SIZE = { width: 2, height: 2 }
 const VIEW_PADDING = 20
 const LABEL_FONT = '650 13px "Segoe UI", system-ui, sans-serif'
 const LABEL_LIMIT = 46
@@ -87,10 +88,40 @@ function minimumSize(point: FlowNode) {
 }
 
 function nodeSize(point: FlowNode, position?: DiagramNodePosition) {
-  if (point.origin === 'boundary' || point.origin === 'unassigned') return BOUNDARY_SIZE
+  if (point.origin === 'boundary') return BOUNDARY_SIZE
+  if (point.origin === 'unassigned') return UNASSIGNED_SIZE
   const minimum = minimumSize(point)
   return { width: Math.max(minimum.width, position?.width ?? BLOCK_SIZE.width),
     height: Math.max(minimum.height, position?.height ?? minimum.height) }
+}
+
+function positionSequence(points: FlowNode[], path: string[]): DiagramPositions {
+  const byId = new Map(points.map((point) => [point.id, point]))
+  const columns = 4
+  const stepX = 342
+  const stepY = 248
+  const firstRow = 148
+  const positions: DiagramPositions = {}
+  path.forEach((id, index) => {
+    const point = byId.get(id)
+    if (!point || point.origin === 'boundary') return
+    const size = nodeSize(point)
+    positions[id] = { ...size, x: 36 + (index % columns) * stepX,
+      y: firstRow + Math.floor(index / columns) * stepY - size.height / 2 }
+  })
+  let above = 0
+  let below = 0
+  for (const point of points) {
+    if (positions[point.id] || point.origin === 'boundary') continue
+    const size = nodeSize(point)
+    if (point.node_type === 'production_control') {
+      positions[point.id] = { ...size, x: 36 + stepX * above++, y: -size.height - 12 }
+    } else if (point.node_type === 'timeline') {
+      positions[point.id] = { ...size, x: 36, width: Math.max(780, size.width),
+        y: firstRow + Math.floor((path.length - 1) / columns) * stepY + 130 + (size.height + 30) * below++ }
+    }
+  }
+  return positions
 }
 
 function nodeGeometry(size: { width: number; height: number }, boundary?: 'input' | 'output', annotation?: boolean) {
@@ -135,7 +166,7 @@ function labelPositionOnRoute(route: DfdRoute, labels: LabelPosition[], blocks: 
 function positionDiagram(points: FlowNode[], flows: Flow[], viewport: { width: number; height: number }, positions: DiagramPositions = {}) {
   if (!points.length) return { nodes: [], edges: [], bounds: { x: 0, y: 0, width: 500, height: 350 } }
   const graph = new dagre.graphlib.Graph({ multigraph: true })
-  graph.setGraph({ rankdir: 'LR', ranksep: 108, nodesep: 37, edgesep: 28, marginx: 24, marginy: 24 })
+  graph.setGraph({ rankdir: 'LR', acyclicer: 'greedy', ranksep: 108, nodesep: 37, edgesep: 28, marginx: 24, marginy: 24 })
   graph.setDefaultEdgeLabel(() => ({}))
   const byId = new Map(points.map((point) => [point.id, point]))
   const sizeOf = (point: FlowNode) => nodeSize(point, positions[point.id])
@@ -158,6 +189,9 @@ function positionDiagram(points: FlowNode[], flows: Flow[], viewport: { width: n
   if (connected.size) dagre.layout(graph)
 
   let isolated = 0
+  let kaizen = 0
+  const fifo = renderedFlows.find((flow) => flow.notation === 'fifo' && connected.has(flow.source_id) && connected.has(flow.target_id))
+  const kaizenCenter = fifo ? (graph.node(fifo.source_id).x + graph.node(fifo.target_id).x) / 2 : (graph.graph().width ?? 240) / 2
   const bottom = connected.size ? (graph.graph().height ?? 0) + 35 : 22
   const rowHeight = Math.max(BLOCK_SIZE.height, ...points.map((point) => sizeOf(point).height))
   const columnWidth = Math.max(BLOCK_SIZE.width, ...points.map((point) => sizeOf(point).width))
@@ -167,7 +201,8 @@ function positionDiagram(points: FlowNode[], flows: Flow[], viewport: { width: n
     const kind = point.origin === 'boundary' || point.origin === 'unassigned' ? point.origin : point.node_type ?? 'room'
     const anchor = kind === 'boundary' || kind === 'unassigned'
     const boundary = kind === 'boundary' ? (point.id === flowBoundaries.input.id ? 'input' : 'output') : undefined
-    const index = node || boundary ? 0 : isolated++
+    const isKaizen = point.node_type === 'kaizen'
+    const index = node || boundary || isKaizen ? 0 : isolated++
     const annotation = isAnnotation(point.node_type)
     const metrics = annotation ? [] : metricEntries(point.metrics)
     return {
@@ -175,6 +210,7 @@ function positionDiagram(points: FlowNode[], flows: Flow[], viewport: { width: n
       type: 'dfd',
       className: `dfd-node-${kind}`,
       position: node ? { x: node.x - size.width / 2, y: node.y - size.height / 2 }
+        : isKaizen ? { x: kaizenCenter - size.width / 2 + (columnWidth + 26) * kaizen++, y: -size.height - 24 }
         : { x: 24 + index % 4 * (columnWidth + 26), y: bottom + Math.floor(index / 4) * (rowHeight + 26) },
       // React Flow retains node and edge visibility when their geometry is known during a drag.
       ...nodeGeometry(size, boundary, annotation),
@@ -183,7 +219,8 @@ function positionDiagram(points: FlowNode[], flows: Flow[], viewport: { width: n
       ariaLabel: `${point.number === undefined ? point.title : `№ ${point.number} · ${point.title}`}
         ${anchor ? '' : kind === 'room' ? '· Помещение' : `· ${nodeNotation[kind]}`}
         ${point.room_name ? ` · ${point.room_name}` : ''}`.replace(/\s+/g, ' ').trim(),
-      data: { title: point.title, boundary, annotation, label: !anchor &&
+      data: { title: point.title, boundary, annotation, label: boundary
+        ? <div className="vsm-door-label"><DoorOpen size={17} aria-hidden="true" />{point.title}</div> : !anchor &&
         <div className="vsm-node-content">
           <div className="vsm-node-heading">
             {kind !== 'room' && ['inventory', 'supplier', 'customer', 'supermarket', 'kaizen'].includes(kind) && <VsmShape kind={kind} />}
@@ -258,16 +295,16 @@ function positionDiagram(points: FlowNode[], flows: Flow[], viewport: { width: n
     }
     if (source?.data.boundary && target?.className === 'dfd-node-unassigned') {
       const start = source.position.x + BOUNDARY_SIZE.width
-      const y = target.position.y + BOUNDARY_SIZE.height / 2
+      const y = source.position.y + BOUNDARY_SIZE.height / 2
       route.points = [{ x: start, y }, { x: target.position.x, y }]
       route.x = (start + target.position.x) / 2
       route.y = y
     }
     if (target?.data.boundary && source?.className === 'dfd-node-unassigned') {
       const end = target.position.x
-      const y = source.position.y + BOUNDARY_SIZE.height / 2
-      route.points = [{ x: source.position.x + BOUNDARY_SIZE.width, y }, { x: end, y }]
-      route.x = (source.position.x + BOUNDARY_SIZE.width + end) / 2
+      const y = target.position.y + BOUNDARY_SIZE.height / 2
+      route.points = [{ x: source.position.x + UNASSIGNED_SIZE.width, y }, { x: end, y }]
+      route.x = (source.position.x + UNASSIGNED_SIZE.width + end) / 2
       route.y = y
     }
     if (source && target) route.points = arrowPoints({ source: nodeAnchor(source, 'source'), target: nodeAnchor(target, 'target'),
@@ -382,12 +419,14 @@ function manualDiagram(automatic: ReturnType<typeof positionDiagram>, points: Fl
       return neighbor ? [neighbor.position.y + sizeOf(neighbor).height / 2] : []
     })
     const y = neighbors.length ? neighbors.reduce((sum, value) => sum + value, 0) / neighbors.length : (top + bottom) / 2
-    positioned.set(node.id, { ...node, position: { x: input ? left - 100 : right + 100, y: y - 1 } })
+    positioned.set(node.id, { ...node, position: { x: input ? left - 100 - BOUNDARY_SIZE.width : right + 100,
+      y: y - BOUNDARY_SIZE.height / 2 } })
   }
   for (const node of automatic.nodes.filter((item) => item.className === 'dfd-node-unassigned')) {
     const edge = automatic.edges.find((item) => item.source === node.id || item.target === node.id)
     const anchor = edge && positioned.get(edge.source === node.id ? edge.target : edge.source)
-    const position = anchor ? { x: anchor.position.x + (edge.source === node.id ? -100 : 100), y: anchor.position.y } : node.position
+    const position = anchor ? { x: anchor.position.x + (edge.source === node.id ? -100 : BOUNDARY_SIZE.width + 100),
+      y: anchor.position.y + BOUNDARY_SIZE.height / 2 - UNASSIGNED_SIZE.height / 2 } : node.position
     positioned.set(node.id, { ...node, position })
   }
   const nodes = automatic.nodes.map((node) => positioned.get(node.id) ?? node)
@@ -412,7 +451,10 @@ function manualDiagram(automatic: ReturnType<typeof positionDiagram>, points: Fl
     const laneHeight = Math.max(28, ...parallel.map((item) => (item.data?.labelHeight ?? 0) + FLOW_LABEL_OFFSET + 6))
     const spread = (lane - (parallel.length - 1) / 2) * laneHeight
     const direct = end.x - start.x >= Math.max(50, edge.data.labelWidth)
-    const routeY = direct ? (start.y + end.y) / 2 + spread : Math.min(source.position.y, target.position.y) - 26 - lane * laneHeight
+    const gapBelowSource = target.position.y - (source.position.y + sourceSize.height)
+    const wrapDown = !direct && gapBelowSource >= 48 && arrowNotation[edge.data.notation].kind === 'material'
+    const routeY = direct ? (start.y + end.y) / 2 + spread
+      : wrapDown ? target.position.y - gapBelowSource / 2 + spread : Math.min(source.position.y, target.position.y) - 26 - lane * laneHeight
     const offset = direct ? 20 : 22 + lane * 10
     const route = simplifyRoute([start, { x: start.x + offset, y: start.y }, { x: start.x + offset, y: routeY },
       { x: end.x - offset, y: routeY }, { x: end.x - offset, y: end.y }, end])
@@ -442,7 +484,6 @@ interface VsmDiagramProps<T extends FlowNode> {
   onCreateConnection: (source: string, target: string) => void
   onZoomChange: (zoom: number) => void
   onClearSelection: () => void
-  roomNavigation?: { targetId: string; disabled: boolean }
   connectionTool?: { notation: FlowNotation; nodeIds: ReadonlySet<string>; onConnect: (source: string, target: string) => void }
   positions: DiagramPositions
   routes: DiagramRoutes
@@ -453,10 +494,11 @@ interface VsmDiagramProps<T extends FlowNode> {
   onDropArrow: (notation: FlowNotation, position: DiagramPosition) => void
   draftArrow?: { geometry: ArrowGeometry; flow: FlowInput; disabled: boolean; onCommit: (geometry: ArrowGeometry) => void }
   onArrowChange?: (flow: Flow, geometry: ArrowGeometry) => void
+  editArrowRoute?: (flow: Flow) => boolean
   reconnectArrow: (flow: Flow) => boolean
   label?: string
   processPath?: string[]
-  processFrameLength?: number
+  sequence?: string[]
 }
 
 export interface ShapePlacement {
@@ -483,7 +525,8 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
   const [livePositions, setLivePositions] = useState<DiagramPositions | null>(null)
   const lastFit = useRef<number | null>(null)
   const positions = useMemo(() => {
-    if (!props.processPath) return props.positions
+    if (!props.processPath) return props.sequence && props.sequence.length > 6
+      ? { ...positionSequence(props.points, props.sequence), ...props.positions } : props.positions
     const ranks = new Map(props.processPath.map((id, index) => [id, index]))
     let support = 0
     return Object.fromEntries(props.points.flatMap((point) => {
@@ -493,7 +536,7 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
       return [[point.id, rank === undefined ? { x: 190 + PROCESS_STEP * support++, y: 0, ...size }
         : { x: 24 + rank * PROCESS_STEP, y: PROCESS_AXIS - size.height / 2, ...size }]]
     }))
-  }, [props.points, props.positions, props.processPath])
+  }, [props.points, props.positions, props.processPath, props.sequence])
   const edgeRoutes = useMemo(() => {
     if (!props.processPath) return props.routes
     return Object.fromEntries(props.flows.flatMap((flow) => {
@@ -521,18 +564,12 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
   }, [timeline, layout.nodes, layout.bounds])
   const viewBounds = useMemo(() => {
     const bounds = layout.bounds
-    let left = Math.min(bounds.x, timelineBox?.x ?? bounds.x)
-    let right = Math.max(bounds.x + bounds.width, timelineBox ? timelineBox.x + timelineBox.width : bounds.x)
-    let top = bounds.y
-    let bottom = timelineBox ? timelineBox.y + timelineBox.height : bounds.y + bounds.height
-    if (props.processFrameLength) {
-      left = Math.min(left, -145)
-      right = Math.max(right, PROCESS_STEP * props.processFrameLength + 10)
-      top = Math.min(top, -75)
-      bottom = Math.max(bottom, 530)
-    }
-    return { x: left, y: top, width: right - left, height: bottom - top }
-  }, [layout.bounds, props.processFrameLength, timelineBox])
+    if (!timelineBox) return bounds
+    const left = Math.min(bounds.x, timelineBox.x)
+    const right = Math.max(bounds.x + bounds.width, timelineBox.x + timelineBox.width)
+    const bottom = timelineBox.y + timelineBox.height
+    return { x: left, y: bounds.y, width: right - left, height: bottom - bounds.y }
+  }, [layout.bounds, timelineBox])
   useImperativeHandle(props.ref, () => ({ getPlacement: (kind) => {
     const initial = snapshotPositions(layout.nodes)
     const blocks = layout.nodes.filter(movable)
@@ -560,15 +597,9 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
   const baseNodes = useMemo(() => committedLayout.nodes.map((node, index) => {
     const point = props.points[index]
     const connected = props.selectedFlow?.source_id === node.id || props.selectedFlow?.target_id === node.id
-    const navigation = point.origin === 'room' ? props.roomNavigation : undefined
     const active = point.origin !== 'boundary' && point.origin !== 'unassigned'
       && (connected || props.selectedPointId === node.id)
     const className = `${node.className ?? ''}${active ? ' dfd-node-active' : ''}`
-    const choose = (event: MouseEvent<HTMLButtonElement>) => {
-      event.stopPropagation()
-      props.onPointDoubleClick(point)
-    }
-
     const draggable = props.editable && !connectionTool && movable(node)
     const selected = props.selectedPointId === node.id && movable(node)
     const connectable = !node.data.annotation && (connectionTool ? !!node.data.boundary || connectionTool.nodeIds.has(node.id)
@@ -580,20 +611,8 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
       finish: (position: DiagramNodePosition) => { resizeNode(node.id, position); dragEnd(); resizing.current = false },
     } : undefined
     const data = { ...node.data, resize }
-    if (!navigation || connectionTool) return { ...node, data, className, connectable, draggable, selected }
-    return {
-      ...node, className, connectable, draggable, selected,
-      data: { ...data, label: <div className="vsm-node-content">
-        {node.data.label}
-        <button type="button" className="vsm-room-open nodrag nopan"
-        aria-label={`Открыть схему помещения «${point.title}»`} aria-controls={navigation.targetId}
-        disabled={navigation.disabled}
-        onClick={choose}>
-        <ArrowUpRight size={17} className="catalog-arrow" aria-hidden="true" />
-      </button></div> },
-    }
-  }), [committedLayout.nodes, props.points, props.selectedFlow, props.selectedPointId, props.roomNavigation,
-    props.editable, connectionTool, props.onPointDoubleClick])
+    return { ...node, data, className, connectable, draggable, selected }
+  }), [committedLayout.nodes, props.points, props.selectedFlow, props.selectedPointId, props.editable, connectionTool])
   const nodes = useMemo(() => {
     if (!livePositions) return baseNodes
     return layout.nodes.map((node, index) => {
@@ -704,7 +723,7 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
     const flow = flowsById.get(edge.id)
     const source = edgeNodes.get(edge.source)
     const target = edgeNodes.get(edge.target)
-    if (!edge.data || !flow || !source || !target) return edge
+    if (!edge.data || !flow || !source || !target || props.editArrowRoute?.(flow) === false) return edge
     const selected = edge.id === props.selectedFlow?.id
     return { ...edge, data: { ...edge.data, editor: {
       notation: edge.data.notation, labelLines: edge.data.labelLines, fullLabel: edge.data.fullLabel,
@@ -798,7 +817,7 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
         onPaneClick={props.onClearSelection}
         onNodeClick={(_event, node) => {
           const point = props.points.find((item) => item.id === node.id)
-          if (point && (point.origin !== 'room' || !props.roomNavigation?.disabled)) props.onPointClick(point)
+          if (point) props.onPointClick(point)
         }}
         onNodeDoubleClick={(_event, node) => {
           const point = props.points.find((item) => item.id === node.id)
@@ -816,7 +835,7 @@ export function VsmDiagram<T extends FlowNode>(props: VsmDiagramProps<T>) {
           <section className="vsm-auto-timeline" aria-label="Автоматическая временная шкала"
             style={{ left: timelineBox.x, top: timelineBox.y, width: timelineBox.width, minHeight: timelineBox.height }}>
             <h3>Автоматическая временная шкала</h3>
-            <p>{timeline.start} → {timeline.end} · {timeline.batch === null ? 'Размер партии по этапам'
+            <p>От «{timeline.start}» до «{timeline.end}» · {timeline.batch === null ? 'Размер партии по этапам'
               : timeline.batch > 1 ? `Партия ${timeline.batch} шт.` : 'Расчёт на единицу'}</p>
             <VsmTimeline steps={timeline.steps} incomplete={timeline.partial} automatic />
           </section>

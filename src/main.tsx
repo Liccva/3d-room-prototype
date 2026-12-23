@@ -6,7 +6,7 @@ import {
   MapPin, Maximize, Minimize, Pencil, Plus, RotateCcw, Trash2, Upload, X,
 } from 'lucide-react'
 import { ApiError, request } from './api'
-import { CreateEnterprisePage, CreateRoomPage, EnterprisePage, EnterprisesPage } from './Catalog'
+import { CreateEnterprisePage, CreateRoomPage, EnterprisePage, EnterprisesPage, useResource } from './Catalog'
 import { DeleteConfirmation } from './DeleteConfirmation'
 import { FlowPanel } from './FlowPanel'
 import { isDeleteShortcut } from './keyboard'
@@ -44,13 +44,17 @@ function ErrorMessage({ children }: { children: string }) {
   return <div className="error-message" role="alert"><CircleAlert size={18} /> {children}</div>
 }
 
-function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string }) {
+function flowCamera(flow: Flow, points: Point[]) {
+  return (points.find((point) => point.id === flow.source_id) ?? points.find((point) => point.id === flow.target_id))?.camera
+}
+
+function RoomPage({ roomId, focusPoint, focusFlow }: { roomId: string; focusPoint?: string; focusFlow?: string }) {
   const viewerStorageKey = `room3d:viewer-open:${roomId}`
   const [room, setRoom] = useState<Room | null>(null)
   const [roomError, setRoomError] = useState('')
   const [roomAttempt, setRoomAttempt] = useState(0)
   const [viewerRequested, setViewerRequested] = useState(() => {
-    if (focusPoint) return false
+    if (focusPoint || focusFlow) return false
     try {
       return window.localStorage.getItem(viewerStorageKey) === '1'
     } catch {
@@ -67,6 +71,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
   const [pointsError, setPointsError] = useState('')
   const [pointsAttempt, setPointsAttempt] = useState(0)
   const [flowState, setFlowState] = useState<ModelFlows | null>(null)
+  const boundary = useResource<Flow[]>(`/api/rooms/${roomId}/boundary-flows`, 'Не удалось загрузить входы и выходы помещения.')
   const [flowAttempt, setFlowAttempt] = useState(0)
   const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null)
   const [processRoutes, setProcessRoutes] = useState<ProcessRoutes>({ routes: [], hasCycle: false, truncated: false })
@@ -89,12 +94,19 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
 
   const model = room?.model
   const modelId = model?.id
-  const opened = !!model && viewerRequested
+  const opened = !!model && viewerRequested && (pointsLoaded || !!pointsError)
   const ready = opened && viewerStatus === 'ready'
   const fullscreen = nativeFullscreen || expanded
   const modelFlows = flowState?.modelId === modelId ? flowState : null
   const flows = modelFlows?.flows ?? EMPTY_FLOWS
-  const selectedFlow = flows.find((flow) => flow.id === selectedFlowId)
+  const boundaryFlows = boundary.data ?? EMPTY_FLOWS
+  const roomFlows = useMemo(() => [...flows, ...boundaryFlows], [flows, boundaryFlows])
+  const sceneFlows = useMemo(() => {
+    const ids = new Set(points.map((point) => point.id))
+    return flows.filter((flow) => ids.has(flow.source_id) && ids.has(flow.target_id))
+  }, [flows, points])
+  const selectedFlow = roomFlows.find((flow) => flow.id === selectedFlowId)
+  const selectedSceneFlow = sceneFlows.find((flow) => flow.id === selectedFlowId)
   const selectedRoute = routeForFlow(processRoutes.routes, selectedFlow?.id, preferredRoute)
   const canAdd = ready && pointsLoaded && !uploading && !saving && !draft
   const sortedPoints = useMemo(() => [...points].sort((a, b) => a.number - b.number), [points])
@@ -177,6 +189,18 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
       })
     return () => abort.abort()
   }, [modelId, flowAttempt])
+
+  useEffect(() => {
+    if (!focusFlow || focusApplied.current || !pointsLoaded || !modelFlows?.flows || !boundary.data) return
+    const flow = roomFlows.find((item) => item.id === focusFlow)
+    if (!flow) return
+    focusApplied.current = true
+    setSelectedFlowId(flow.id)
+    if (sceneFlows.some((item) => item.id === flow.id)) {
+      queuedPose.current = flowCamera(flow, points) ?? null
+      setViewerRequested(true)
+    } else requestAnimationFrame(() => document.querySelector('.flow-card')?.scrollIntoView({ block: 'start' }))
+  }, [focusFlow, pointsLoaded, points, modelFlows?.flows, boundary.data, roomFlows, sceneFlows])
 
   function openViewer() {
     if (opened) return
@@ -278,8 +302,9 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
       setPoints((items) => items.filter((point) => point.id !== id))
       setFlowState((current) => current && current.modelId === modelId && current.flows
         ? { ...current, flows: current.flows.filter((flow) => flow.source_id !== id && flow.target_id !== id) } : current)
+      boundary.setData((items) => items?.filter((flow) => flow.source_id !== id && flow.target_id !== id) ?? [])
       setSelectedId((current) => current === id ? null : current)
-      setSelectedFlowId((current) => flows.some((flow) => flow.id === current
+      setSelectedFlowId((current) => roomFlows.some((flow) => flow.id === current
         && (flow.source_id === id || flow.target_id === id)) ? null : current)
       cancelPlacement()
     } catch (issue) {
@@ -315,6 +340,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
       setPointsError('')
       setViewerStatus('loading')
       setRoom((current) => current && { ...current, model: uploaded })
+      boundary.retry()
       setViewerRequested(true)
     } catch (error) {
       setUploadError(error instanceof ApiError ? error.message : 'Не удалось загрузить файл. Попробуйте ещё раз.')
@@ -345,7 +371,14 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
   function chooseFlow(flow: Flow, routeId?: string) {
     if (draft || choosing) return
     selectFlow(flow, routeId)
-    openViewer()
+    const pose = flowCamera(flow, points)
+    if (ready) {
+      if (pose) viewer.current?.goTo(pose)
+      else viewer.current?.reset()
+    } else {
+      queuedPose.current = pose ?? null
+      openViewer()
+    }
   }
 
   function storeFlow(versionId: string, flow: Flow) {
@@ -515,12 +548,13 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
               <div className="viewport">
                 {model && opened && (
                   <Viewer key={`${model.id}:${viewerAttempt}`} ref={viewer} url={model.url} modelId={model.id}
+                    startCamera={model.start_camera ?? sortedPoints[0]?.camera}
                     choosingPoint={choosing} draftPosition={draft && !draft.id ? draft.position : null}
                     showPointInfo={fullscreen && !draft && !choosing} onEditPoint={editPoint}
                     onDeletePoint={requestPointDeletion}
-                    points={points} flows={flows} selectedPoint={selectedId} selectedFlow={selectedFlow}
-                    processRoutes={processRoutes.routes} selectedRoute={selectedRoute}
-                    onPick={pickLocation} onFlowClick={chooseFlow}
+                    points={points} flows={sceneFlows} selectedPoint={selectedId} selectedFlow={selectedSceneFlow}
+                    processRoutes={processRoutes.routes} selectedRoute={selectedSceneFlow ? selectedRoute : undefined}
+                    onPick={pickLocation} onFlowClick={selectFlow}
                     onPointClick={(point) => {
                       if (draft || choosing) return
                       setSelectedId((current) => current === point.id ? null : point.id)
@@ -622,7 +656,10 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
             </aside>}
           </div>
           {modelId && <FlowPanel key={modelId} endpoint={`/api/models/${modelId}/flows`} points={sortedPoints} flows={flows}
-            loaded={pointsLoaded && !!modelFlows?.flows} loadError={modelFlows?.error || pointsError}
+            context={{ flows: boundaryFlows, endpoint: room ? `/api/enterprises/${room.enterprise_id}/flows` : undefined,
+              onEdit: (flow) => { if (room) window.location.hash = `/enterprises/${room.enterprise_id}/flows/${flow.id}` },
+              onDelete: (id) => boundary.setData((items) => items?.filter((item) => item.id !== id) ?? []) }}
+            loaded={pointsLoaded && !!modelFlows?.flows && boundary.data !== null} loadError={modelFlows?.error || pointsError || boundary.error}
             disabled={uploading || saving || !!draft || !!confirmPoint || choosing}
             selectedFlow={selectedFlow} selectedPointId={selectedId} selectedRouteId={selectedRoute?.id}
             onRoutesChange={setProcessRoutes}
@@ -632,6 +669,7 @@ function RoomPage({ roomId, focusPoint }: { roomId: string; focusPoint?: string 
             onSave={(flow) => storeFlow(modelId, flow)}
             onDelete={(flowId) => removeFlow(modelId, flowId)}
             onRetry={() => {
+              if (boundary.error) boundary.retry()
               if (pointsError) {
                 setPointsError('')
                 setPointsAttempt((attempt) => attempt + 1)
@@ -662,11 +700,17 @@ function App() {
     if (section === 'enterprises') {
       if (id === 'new' && !action) page = <CreateEnterprisePage />
       else if (action === 'rooms' && step === 'new') page = <CreateRoomPage key={id} enterpriseId={id} />
+      else if (action === 'flows' && /^[a-f0-9]{32}$/.test(step ?? '')) {
+        page = <EnterprisePage key={`${id}:${step}`} enterpriseId={id} focusFlow={step} />
+      }
       else if (!action) page = <EnterprisePage key={id} enterpriseId={id} />
     } else if (section === 'rooms') {
       if (action === 'photo-sets' && !step) page = <PhotoIntakePage key={id} roomId={id} />
       else if (action === 'points' && /^[a-f0-9]{32}$/.test(step ?? '')) {
         page = <RoomPage key={`${id}:${step}`} roomId={id} focusPoint={step} />
+      }
+      else if (action === 'flows' && /^[a-f0-9]{32}$/.test(step ?? '')) {
+        page = <RoomPage key={`${id}:${step}`} roomId={id} focusFlow={step} />
       }
       else if (!action) page = <RoomPage key={id} roomId={id} />
     }

@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
-import { ArrowUpRight, CircleAlert, LoaderCircle, Maximize, Minimize, Pencil, Plus, Trash2, Workflow, X } from 'lucide-react'
+import type { FormEvent } from 'react'
+import { ArrowUpRight, CircleAlert, LoaderCircle, Pencil, Plus, Trash2, Workflow, X } from 'lucide-react'
 import { ApiError, request } from './api'
 import { VsmDiagram } from './VsmDiagram'
 import type { VsmDiagramControls } from './VsmDiagram'
@@ -35,14 +35,12 @@ interface LayoutChange {
 
 interface FlowPanelProps<T extends FlowNode> {
   endpoint?: string
-  enterpriseView?: { viewportId: string; navigation: ReactNode; roomContent?: ReactNode }
-  embedded?: {
-    diagramLabel: string
-    contextFlows: Flow[]
-    contextEndpoint: string
-    onEditContextFlow: (flow: Flow) => void
-    onDeleteContextFlow: (id: string) => void
-    onAttachContextFlow: (id: string, pointId: string) => Promise<void>
+  enterprise?: boolean
+  context?: {
+    flows: Flow[]
+    endpoint?: string
+    onEdit: (flow: Flow) => void
+    onDelete?: (id: string) => void
   }
   points: T[]
   flows: Flow[]
@@ -76,6 +74,7 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
   const [entityDraft, setEntityDraft] = useState<{ entity: FlowNode } | null>(null)
   const [arrowTool, setArrowTool] = useState<FlowKind | null>(null)
   const [preferredRoute, setPreferredRoute] = useState<string>()
+  const [splitRoutes, setSplitRoutes] = useState(true)
   const [draftGeometry, setDraftGeometry] = useState<ArrowGeometry | null>(null)
   const [positions, setPositions] = useState<DiagramPositions | null>(null)
   const [routes, setRoutes] = useState<DiagramRoutes>({})
@@ -91,59 +90,42 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
   const diagram = useRef<VsmDiagramControls>(null)
   const panel = useRef<HTMLElement>(null)
   const formId = useId()
-  const processMapsId = `${formId}-process-maps`
+  const canvasId = `${formId}-canvas`
   const selected = props.selectedFlow
-  const { embedded, endpoint, enterpriseView } = props
+  const { context, endpoint, enterprise } = props
   const entitiesEndpoint = endpoint?.replace(/\/flows$/, '/entities')
   const layoutEndpoint = endpoint?.replace(/\/flows$/, '/layout')
   const routesEndpoint = endpoint?.replace(/\/flows$/, '/routes')
   const nodes = useMemo(() => [...props.points, ...(entities ?? [])], [entities, props.points])
   const pointsById = useMemo(() => new Map(nodes.map((point) => [point.id, point])), [nodes])
   const activeObject = selected ? undefined : pointsById.get(props.selectedPointId ?? nodeId ?? '')
-  const activeEntity = activeObject?.origin === 'entity' ? activeObject : undefined
+  const activeEntity = activeObject?.origin === 'entity' && !activeObject.room_id ? activeObject : undefined
   const activePoint = activeObject && !activeEntity ? props.points.find((point) => point.id === activeObject.id) : undefined
-  const rooms = !!enterpriseView
-  const roomContent = enterpriseView?.roomContent
-  const contextFlows = embedded?.contextFlows
-  const graph = useMemo(() => {
-    if (contextFlows) return {
-      nodes,
-      flows: [...props.flows, ...contextFlows],
-    }
-    if (!rooms) return { nodes, flows: props.flows }
-    const roomByPoint = new Map(nodes.filter((node) => node.origin === 'point')
-      .map((node) => [node.id, node.room_id]))
-    const overviewNodes = nodes.filter((node) => node.origin !== 'point')
-    const overviewFlows = props.flows.flatMap((flow) => {
-      const source_id = roomByPoint.get(flow.source_id) ?? flow.source_id
-      const target_id = roomByPoint.get(flow.target_id) ?? flow.target_id
-      return source_id === target_id ? [] : [{ ...flow, source_id, target_id }]
-    })
-    return { nodes: overviewNodes, flows: overviewFlows }
-  }, [contextFlows, nodes, props.flows, rooms])
-  const connectableIds = new Set(graph.nodes.filter((node) => !isAnnotation(node.node_type)).map((node) => node.id))
-  const contextSelected = embedded?.contextFlows.some((flow) => flow.id === selected?.id)
-  const canAttach = contextSelected && selected?.source_id === flowBoundaries.input.id
-    && selected.target_id.startsWith(unassignedFlowEnd) && props.points.length > 0
-  const graphFlows = graph.flows
+  const contextFlows = context?.flows
+  const connectableIds = new Set(nodes.filter((node) => node.origin !== 'unassigned' && !isAnnotation(node.node_type)).map((node) => node.id))
+  const contextSelected = contextFlows?.some((flow) => flow.id === selected?.id)
+  const graphFlows = useMemo(() => contextFlows ? [...props.flows, ...contextFlows] : props.flows, [contextFlows, props.flows])
   const graphNodes = useMemo(() => {
     const freeEnds: FlowNode[] = (contextFlows ?? []).flatMap((flow) =>
       [flow.source_id, flow.target_id].filter((id) => id.startsWith(unassignedFlowEnd))
         .map((id) => ({ id, title: 'Точка не назначена', origin: 'unassigned' })))
-    return [...graph.nodes, ...freeEnds, ...boundaryNodes.filter((node) =>
-      (arrowTool && graph.nodes.length > 0) || graphFlows.some((flow) => flow.source_id === node.id || flow.target_id === node.id))]
+    return [...nodes, ...freeEnds, ...boundaryNodes.filter((node) =>
+      (arrowTool && nodes.length > 0) || graphFlows.some((flow) => flow.source_id === node.id || flow.target_id === node.id))]
   },
-  [arrowTool, contextFlows, graph.nodes, graphFlows])
+  [arrowTool, contextFlows, nodes, graphFlows])
   const processRoutes = useMemo(() => buildProcessRoutes(graphNodes, graphFlows), [graphNodes, graphFlows])
   const { onRoutesChange } = props
   useEffect(() => { onRoutesChange?.(processRoutes) }, [onRoutesChange, processRoutes])
   const activeRoute = routeForFlow(processRoutes.routes, selected?.id, props.selectedRouteId ?? preferredRoute)
-  const showProcessMaps = processRoutes.routes.length > 1
-  const heading = rooms ? 'Карта потоков предприятия · VSM' : 'Карта потока создания ценности · VSM'
+  const hasParallelRoutes = processRoutes.routes.length > 1
+  const showProcessMaps = hasParallelRoutes && splitRoutes
+  const heading = enterprise ? 'Карта потоков предприятия · VSM' : 'Карта потока создания ценности · VSM'
   const loaded = props.loaded && (!entitiesEndpoint || entities !== null) && (!layoutEndpoint || positions !== null)
   const canInteract = loaded && !props.disabled && !busy && !layoutBusy
   const canWrite = canInteract && !!endpoint
-  const selectedFlowEndpoint = contextSelected ? embedded?.contextEndpoint : endpoint
+  const selectedFlowEndpoint = contextSelected ? context?.endpoint : endpoint
+  const canInspectFlow = selected && [selected.source_id, selected.target_id].every((id) =>
+    props.points.some((point) => point.id === id && (point.origin === 'point' || point.number !== undefined)))
 
   useEffect(() => {
     if (props.selectedPointId || props.selectedFlow) setNodeId(null)
@@ -177,7 +159,7 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
 
   async function saveLayout(changed: DiagramPositions, initial: DiagramPositions = {}) {
     if (!layoutEndpoint || savingLayout.current) return
-    const existing = new Set([...graph.nodes.map((node) => node.id), ...Object.keys(changed)])
+    const existing = new Set([...nodes.map((node) => node.id), ...Object.keys(changed)])
     const onlyExisting = (items: DiagramPositions) => Object.fromEntries(Object.entries(items).filter(([id]) => existing.has(id)))
     const initialPositions = Object.fromEntries(Object.entries(initial).filter(([id]) => !positions?.[id] && !changed[id]))
     const change = {
@@ -262,18 +244,13 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
     return point ? formatNode(point) : 'Узел недоступен'
   }
 
-  function graphEndpoint(id: string) {
-    return (rooms && pointsById.get(id)?.room_id) || id
-  }
-
   function endpointOptions(key: 'source_id' | 'target_id') {
     if (!draft) return []
     const boundary = key === 'source_id' ? flowBoundaries.input : flowBoundaries.output
     const otherId = key === 'source_id' ? draft.target_id : draft.source_id
     const endpoints = nodes.filter((node) => !isAnnotation(node.node_type))
     if (draft.id) return boundaryNodes.some((point) => point.id === otherId) ? endpoints : [boundary, ...endpoints]
-    return draft[key] === boundary.id ? [boundary]
-      : endpoints.filter((point) => graphEndpoint(point.id) === graphEndpoint(draft[key]))
+    return draft[key] === boundary.id ? [boundary] : endpoints.filter((point) => point.id === draft[key])
   }
 
   function endpointField(key: 'source_id' | 'target_id', title: string) {
@@ -327,8 +304,7 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
     if (!canWrite || !draft || uncertainSave) return
     setDraftGeometry(geometry)
     setDraft((current) => current && { ...current,
-      source_id: geometry.sourceId === graphEndpoint(current.source_id) ? current.source_id : geometry.sourceId ?? '',
-      target_id: geometry.targetId === graphEndpoint(current.target_id) ? current.target_id : geometry.targetId ?? '',
+      source_id: geometry.sourceId ?? '', target_id: geometry.targetId ?? '',
     })
     setError('')
   }
@@ -398,7 +374,7 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
 
   async function changeSavedArrow(graphFlow: Flow, geometry: ArrowGeometry) {
     if (!canWrite || !routesEndpoint || !endpoint) return
-    const original = props.flows.find((flow) => flow.id === graphFlow.id) ?? embedded?.contextFlows.find((flow) => flow.id === graphFlow.id)
+    const original = graphFlows.find((flow) => flow.id === graphFlow.id)
     if (!original) return
     if (!geometry.sourceId || !geometry.targetId || geometry.sourceId === geometry.targetId) {
       setError('Подключите стрелку к двум разным блокам.')
@@ -406,7 +382,8 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
     }
     const source_id = geometry.sourceId === graphFlow.source_id ? original.source_id : geometry.sourceId
     const target_id = geometry.targetId === graphFlow.target_id ? original.target_id : geometry.targetId
-    const contextFlow = embedded?.contextFlows.some((flow) => flow.id === original.id)
+    const contextFlow = contextFlows?.some((flow) => flow.id === original.id)
+    if (contextFlow && !context?.endpoint) return
     const reconnect = !contextFlow && (source_id !== original.source_id || target_id !== original.target_id)
     const previous = routes[original.id]
     const points = geometry.waypoints ?? []
@@ -424,7 +401,8 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
       if (reconnect) {
         const saved = await request<Flow>(`${endpoint}/${original.id}`, {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source_id, target_id, kind: original.kind, label: original.label }),
+          body: JSON.stringify({ source_id, target_id, kind: original.kind, label: original.label,
+            notation: original.notation, metrics: original.metrics }),
         })
         keepCurrentLayout()
         props.onSave(saved)
@@ -462,8 +440,8 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
     try {
       if (selected && selectedFlowEndpoint) {
         await request<void>(`${selectedFlowEndpoint}/${selected.id}`, { method: 'DELETE' })
-        if (contextSelected && embedded) {
-          embedded.onDeleteContextFlow(selected.id)
+        if (contextSelected) {
+          context?.onDelete?.(selected.id)
           props.onClear()
         } else props.onDelete(selected.id)
       } else if (activeEntity && entitiesEndpoint) {
@@ -492,19 +470,6 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
     panel.current?.focus({ preventScroll: true })
   }
 
-  async function attachFlow(pointId: string) {
-    if (!selected || !embedded || !canAttach || !canInteract || !pointId) return
-    setError('')
-    setBusy(true)
-    try {
-      await embedded.onAttachContextFlow(selected.id, pointId)
-    } catch (issue) {
-      setError(issue instanceof Error ? issue.message : 'Не удалось подключить поток.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   function chooseNode(node: FlowNode) {
     if (draft || busy || entityDraft || arrowTool) return
     if (node.origin === 'boundary' || node.origin === 'unassigned') return
@@ -517,29 +482,36 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
   function openPoint(node: FlowNode) {
     const point = props.points.find((item) => item.id === node.id)
     if (point) {
-      if (point.origin !== 'room') setExpanded(false)
+      setExpanded(false)
       props.onPointClick(point)
-      if (!rooms && !embedded) requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
+      if (!enterprise) requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
     }
   }
 
   function editObject(node: FlowNode) {
     if (!canInteract || draft || entityDraft || arrowTool) return
-    if (node.origin === 'entity' && canWrite) { chooseNode(node); setEntityDraft({ entity: node }); return }
+    if (node.origin === 'entity' && !node.room_id && canWrite) { chooseNode(node); setEntityDraft({ entity: node }); return }
     const point = props.points.find((item) => item.id === node.id)
     if (point && point.origin !== 'room' && props.onRequestEditPoint) {
       setExpanded(false)
       props.onRequestEditPoint(point)
-      if (!embedded) requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
+      if (!enterprise) requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
     } else openPoint(node)
   }
 
-  function editSelectedFlow(flow: Flow) {
+  function editSelectedFlow(flow: Flow, routeId?: string) {
     if (!canInteract || draft || entityDraft || arrowTool) return
-    const original = props.flows.find((item) => item.id === flow.id) ?? embedded?.contextFlows.find((item) => item.id === flow.id)
+    const original = graphFlows.find((item) => item.id === flow.id)
     if (!original) return
-    if (embedded?.contextFlows.some((item) => item.id === flow.id)) embedded.onEditContextFlow(original)
-    else { chooseFlow(original); openDraft(original) }
+    if (contextFlows?.some((item) => item.id === flow.id)) context?.onEdit(original)
+    else { chooseFlow(original, routeId); openDraft(original) }
+  }
+
+  function clearSelection() {
+    if (draft || busy || entityDraft || arrowTool) return
+    setNodeId(null)
+    setError('')
+    props.onClear()
   }
 
   function toggleEditor() {
@@ -548,13 +520,13 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
   }
 
   return (
-    <section ref={panel} tabIndex={-1} className={`${embedded ? 'flow-subpanel' : 'flow-card'} vsm-editor${expanded ? ' vsm-editor-expanded' : ''}${showProcessMaps ? ' vsm-editor-processes' : ''}`}
-      aria-label={embedded?.diagramLabel ?? heading} onKeyDown={(event) => {
+    <section ref={panel} tabIndex={-1} className={`flow-card vsm-editor${expanded ? ' vsm-editor-expanded' : ''}`}
+      aria-label={heading} onKeyDown={(event) => {
         if (event.key === 'Escape' && arrowTool) { closeDraft(); event.preventDefault(); return }
         if (event.key === 'Escape' && entityDraft) { setEntityDraft(null); event.preventDefault(); return }
         if (event.key === 'Escape' && draft) { closeDraft(); event.preventDefault(); return }
         if (event.key === 'Escape' && expanded) { setExpanded(false); event.preventDefault(); event.stopPropagation(); return }
-        if (roomContent || !canInteract || draft || entityDraft || arrowTool || !isDeleteShortcut(event)) return
+        if (!canInteract || draft || entityDraft || arrowTool || !isDeleteShortcut(event)) return
         const point = activePoint?.origin === 'room' ? undefined : activePoint
         if (!selected && !activeEntity && (!point || !props.onRequestDeletePoint)) return
         event.preventDefault()
@@ -562,22 +534,18 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
         if (selected || activeEntity) void removeSelection()
         else if (point) props.onRequestDeletePoint?.(point)
       }}>
-      {!embedded && <div className="flow-header">
+      <div className="flow-header">
         <h2><Workflow size={19} /> {heading}</h2>
-        {roomContent && <button type="button" className="button button-quiet" onClick={toggleEditor}>
-          {expanded ? <Minimize size={17} /> : <Maximize size={17} />} {expanded ? 'Свернуть' : 'На весь экран'}
-        </button>}
-      </div>}
-      {enterpriseView?.navigation}
-      <div id={enterpriseView?.viewportId} className={enterpriseView ? 'enterprise-flow-viewport' : undefined}>
-        {!roomContent && loaded && <FlowTools disabled={!canWrite || !!draft || !!entityDraft}
+      </div>
+      <div>
+        {loaded && <FlowTools disabled={!canWrite || !!draft || !!entityDraft}
           hasNodes={connectableIds.size > 0} activeKind={arrowTool ?? undefined}
           expanded={expanded} zoom={zoom}
-          processMaps={showProcessMaps ? { id: processMapsId, count: processRoutes.routes.length } : undefined}
+          maps={hasParallelRoutes ? { id: canvasId, count: processRoutes.routes.length, split: splitRoutes, onChange: setSplitRoutes } : undefined}
           onMove={() => { if (!busy && arrowTool) closeDraft() }}
           onArrange={() => void arrangeLayout()} onFit={() => diagram.current?.fit()} onZoomIn={() => diagram.current?.zoomIn()}
           onZoomOut={() => diagram.current?.zoomOut()} onExpand={toggleEditor} />}
-        {!roomContent && (props.loadError || entityError || layoutLoadError) && <div className="flow-message" role="alert">
+        {(props.loadError || entityError || layoutLoadError) && <div className="flow-message" role="alert">
           <CircleAlert size={18} /> {props.loadError || entityError || layoutLoadError}
           <button type="button" className="button button-outline" onClick={() => {
             if (props.loadError) props.onRetry()
@@ -585,13 +553,25 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
             if (layoutLoadError) { setLayoutLoadError(''); setLayoutAttempt((step) => step + 1) }
           }}>Повторить</button>
         </div>}
-        {!roomContent && !loaded && !props.loadError && !entityError && !layoutLoadError && <div className="flow-message" role="status">
+        {!loaded && !props.loadError && !entityError && !layoutLoadError && <div className="flow-message" role="status">
           <LoaderCircle className="spinner" size={18} /> Загружаем схему…
         </div>}
-        {roomContent ?? (loaded && (
-          <div className="flow-workspace flow-workspace-detail vsm-editor-workspace">
-            <div className="flow-diagram-area">
-              <div className={`vsm-workarea${endpoint ? ' vsm-workarea-palette' : ''}`}>
+        {loaded && (
+          <div className={`flow-workspace flow-workspace-detail vsm-editor-workspace${showProcessMaps ? ' vsm-workspace-routes' : ''}`}>
+            <div id={canvasId} className="flow-diagram-area">
+              {showProcessMaps ? <VsmProcessMaps data={processRoutes} selectedRoute={activeRoute?.id}
+                selectedFlow={selected} selectedPointId={activeObject?.id ?? null} disabled={!canInteract || !!draft || !!entityDraft}
+                onFlowClick={(flow, routeId) => {
+                  const original = props.flows.find((item) => item.id === flow.id) ?? contextFlows?.find((item) => item.id === flow.id)
+                  if (original) chooseFlow(original, routeId)
+                }}
+                onFlowDoubleClick={editSelectedFlow}
+                onPointClick={chooseNode} onPointDoubleClick={editObject} onClearSelection={clearSelection}
+                onInspectFlow={props.onInspectFlow && ((flow, routeId) => {
+                  setExpanded(false)
+                  props.onInspectFlow?.(flow, routeId)
+                  requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
+                })} /> : <div className={`vsm-workarea${endpoint ? ' vsm-workarea-palette' : ''}`}>
                 {endpoint && <aside className="vsm-palette" aria-label="Панель объектов VSM">
                   <h3>Фигуры</h3>
                   <VsmShapePicker disabled={!canWrite || !!draft || !!entityDraft} draggable annotations onSelect={addShape} />
@@ -600,41 +580,32 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
                 </aside>}
                 <div className="vsm-canvas">
                 <VsmDiagram ref={diagram} points={graphNodes} flows={graphFlows}
+                sequence={enterprise && processRoutes.routes.length === 1 ? processRoutes.routes[0].pathIds : undefined}
                 positions={positions ?? {}} routes={routes} editable={canWrite && !draft && !entityDraft}
                 arrangeVersion={arrangeVersion}
                 onPositionsChange={(changed, initial) => void saveLayout(changed, initial)}
                 onDropShape={addShape}
                 onDropArrow={addArrow}
                 draftArrow={draft && draftGeometry ? { geometry: { ...draftGeometry,
-                  sourceId: draft.source_id ? graphEndpoint(draft.source_id) : undefined,
-                  targetId: draft.target_id ? graphEndpoint(draft.target_id) : undefined }, flow: draft,
+                  sourceId: draft.source_id || undefined, targetId: draft.target_id || undefined }, flow: draft,
                   disabled: !canWrite || uncertainSave, onCommit: changeDraftArrow } : undefined}
                 onArrowChange={(flow, geometry) => void changeSavedArrow(flow, geometry)}
-                reconnectArrow={(flow) => !embedded?.contextFlows.some((item) => item.id === flow.id)}
+                editArrowRoute={(flow) => !!context?.endpoint || !contextFlows?.some((item) => item.id === flow.id)}
+                reconnectArrow={(flow) => !contextFlows?.some((item) => item.id === flow.id)}
                 selectedPointId={activeObject?.id ?? null}
                 selectedFlow={graphFlows.find((flow) => flow.id === selected?.id)}
-                label={embedded?.diagramLabel ?? (rooms ? 'Связи на уровне предприятия' : undefined)}
+                label={enterprise ? 'Последовательность процессов предприятия' : undefined}
                 connectionTool={draft && arrowTool && canWrite ? {
                   notation: draft.notation ?? defaultArrowNotation[arrowTool], nodeIds: connectableIds, onConnect: finishArrow,
                 } : undefined}
-                roomNavigation={enterpriseView && {
-                  targetId: enterpriseView.viewportId, disabled: busy || !!draft || !!entityDraft,
-                }}
                 onPointClick={chooseNode}
                 onPointDoubleClick={editObject}
                 onFlowDoubleClick={editSelectedFlow}
                 onCreateConnection={createConnection}
                 onZoomChange={setZoom}
-                onClearSelection={() => {
-                  if (draft || busy || entityDraft || arrowTool) return
-                  setNodeId(null)
-                  setError('')
-                  props.onClear()
-                }}
+                onClearSelection={clearSelection}
                 onFlowClick={(flow) => {
-                  const original = props.flows.find((item) => item.id === flow.id)
-                    ?? embedded?.contextFlows.find((item) => item.id === flow.id)
-                  if (original) chooseFlow(original)
+                  chooseFlow(flow)
                 }} />
               {(layoutBusy || layoutError) && <div className="vsm-layout-status" role={layoutError ? 'alert' : 'status'}>
                 {layoutBusy ? <><LoaderCircle size={15} className="spinner" /> Сохраняем расположение…</> : <>
@@ -643,7 +614,7 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
                 </>}
               </div>}
                 </div>
-              </div>
+              </div>}
             </div>
             <aside className="vsm-inspector" aria-label="Свойства выбранного объекта">
             <h3 className="vsm-inspector-title">Свойства</h3>
@@ -667,12 +638,6 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
                   </> : <>
                     <FlowEndpoints source={pointLabel(draft.source_id)} target={pointLabel(draft.target_id)} />
                     <p className="vsm-arrow-hint">Перетащите концы к блокам, а маркеры — для настройки маршрута. Shift и перетаскивание участка добавляют изгибы.</p>
-                    {rooms && (endpointOptions('source_id').length > 1 || endpointOptions('target_id').length > 1) &&
-                      <details className="flow-endpoint-options">
-                        <summary>Уточнить точки интереса</summary>
-                        {endpointOptions('source_id').length > 1 && endpointField('source_id', 'Откуда')}
-                        {endpointOptions('target_id').length > 1 && endpointField('target_id', 'Куда')}
-                      </details>}
                   </>}
                   <label>Обозначение стрелки
                     <select value={draft.notation ?? defaultArrowNotation[draft.kind]}
@@ -756,7 +721,7 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
                   </span>
                   <div className="record-title-actions">
                     <button type="button" className="button button-quiet icon-button" title="Изменить связь"
-                      aria-label="Изменить связь" disabled={!canInteract || !selectedFlowEndpoint}
+                      aria-label="Изменить связь" disabled={!canInteract || (!selectedFlowEndpoint && !contextSelected)}
                       onClick={() => editSelectedFlow(selected)}>
                       <Pencil size={16} />
                     </button>
@@ -779,20 +744,13 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
                     <dt>{metric.name}</dt><dd>{[metric.value, metric.unit].filter(Boolean).join(' ')}</dd>
                   </div>)}
                 </dl>}
-                {endpoint && <p className="vsm-arrow-hint">Квадраты на изгибах и ромбы на участках меняют маршрут. Shift и перетаскивание добавляют изгибы, правый щелчок по изгибу удаляет его.</p>}
-                {props.onInspectFlow && <button type="button" className="button button-outline" onClick={() => {
+                {endpoint && (!contextSelected || context?.endpoint) && <p className="vsm-arrow-hint">Квадраты на изгибах и ромбы на участках меняют маршрут. Shift и перетаскивание добавляют изгибы, правый щелчок по изгибу удаляет его.</p>}
+                {props.onInspectFlow && canInspectFlow && <button type="button" className="button button-outline" onClick={() => {
                   setExpanded(false); props.onInspectFlow?.(selected, activeRoute?.id)
                   requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
                 }}><ArrowUpRight size={16} /> Показать в 3D</button>}
                 {routes[selected.id] && <button type="button" className="button button-outline" disabled={!canWrite}
                   onClick={() => void restoreArrowRoute()}>Автоматический маршрут</button>}
-                {canAttach && <label className="flow-field">
-                  Подключить к точке
-                  <select value="" disabled={!canInteract} onChange={(event) => void attachFlow(event.target.value)}>
-                    <option value="">{busy ? 'Подключение…' : 'Выберите точку'}</option>
-                    {props.points.map((point) => <option key={point.id} value={point.id}>{formatNode(point)}</option>)}
-                  </select>
-                </label>}
                 {error && <div className="error-message" role="alert"><CircleAlert size={17} /> {error}</div>}
               </div>
             ) : activePoint ? <div className="flow-detail">
@@ -808,23 +766,12 @@ export function FlowPanel<T extends FlowNode>(props: FlowPanelProps<T>) {
               {metricEntries(activePoint.metrics).length > 0 && <dl className="flow-endpoints">{metricEntries(activePoint.metrics).map((metric) =>
                 <div key={metric.key} className="vsm-inspector-metric"><dt>{metric.label}</dt><dd>{metric.value.toLocaleString('ru-RU')} {metric.unit}</dd></div>)}</dl>}
               <button type="button" className="button button-outline" onClick={() => openPoint(activePoint)}><ArrowUpRight size={16} />
-                {activePoint.origin === 'room' ? 'Открыть помещение' : embedded ? 'Показать точку' : 'Показать в 3D'}</button>
+                {activePoint.origin === 'room' || activePoint.origin === 'entity' ? 'Открыть помещение' : 'Показать в 3D'}</button>
             </div> : <div className="vsm-inspector-empty"><p>Выберите фигуру или связь.</p><p>Двойной щелчок открывает редактирование.</p>
               {error && <div className="error-message" role="alert"><CircleAlert size={17} /> {error}</div>}</div>}
             </aside>
           </div>
-        ))}
-        {!roomContent && loaded && showProcessMaps && <VsmProcessMaps id={processMapsId} data={processRoutes} selectedRoute={activeRoute?.id}
-          selectedFlow={selected} selectedPointId={activeObject?.id ?? null} disabled={!canInteract || !!draft || !!entityDraft}
-          onFlowClick={(flow, routeId) => {
-            const original = props.flows.find((item) => item.id === flow.id) ?? contextFlows?.find((item) => item.id === flow.id)
-            if (original) chooseFlow(original, routeId)
-          }}
-          onPointClick={chooseNode} onInspectFlow={props.onInspectFlow && ((flow, routeId) => {
-            setExpanded(false)
-            props.onInspectFlow?.(flow, routeId)
-            requestAnimationFrame(() => document.querySelector('.workspace')?.scrollIntoView({ block: 'start' }))
-          })} />}
+        )}
       </div>
     </section>
   )
